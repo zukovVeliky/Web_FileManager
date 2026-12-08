@@ -114,7 +114,7 @@ public sealed class JsonComponentSettingsProvider : IComponentSettingsProvider
                             PageScope = "/",
                             Settings = new CKEditorComponentSettingsOverride
                             {
-                                SetPath = "UzivatelskeSoubory",
+                                SetPath = "media/soubory",
                                 CallbackName = "ZachyceniURLCKeditor_home",
                                 PopupName = "FileManagerPicker_home"
                             }

@@ -15,7 +15,7 @@ public sealed class AvatarComponentSettings
 
 public sealed class CKEditorComponentSettings
 {
-    public string SetPath { get; set; } = "UzivatelskeSoubory";
+    public string SetPath { get; set; } = "media/soubory";
     public string CallbackName { get; set; } = "ZachyceniURLCKeditor";
     public string PickerAllowExt { get; set; } = "jpg,jpeg,png,gif,bmp,webp,svg,pdf";
     public string PopupName { get; set; } = "FileManagerPicker";

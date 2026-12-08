@@ -1,6 +1,6 @@
 ﻿# Integration Notes
 
-Tato komponenta je distribuována jako „copy package“.
+Tato komponenta je distribuována jako „copy package“ (verze 2.0.0).
 
 ## Cílové umístění (bez změn)
 - server: `Areas/FileManager`
@@ -13,8 +13,15 @@ Tato komponenta je distribuována jako „copy package“.
 - API base `/api/filemanager`
 - namespace `WebFileManager.*`
 
-## Parametry
-Podporované URL query parametry jsou popsány v root `README.md`.
+## Napojení na hostitele
+- přístup: `AddWebFileManager(policy => …)`, politika `WebFileManager`
+- další složky pro zápis: `AddFileManagerRoot(new FileManagerRoot("cesta", ShrinkImages, MaxDimension))`
+- picker: `/FileManager?picker=1&callback=MojeFunkce`, výběr zavolá `window.opener.MojeFunkce(url, nazev)`
+
+## Parametry a API
+- URL parametry a kořenové složky: root `README.md`
+- API: `docs/API.md`
+- změny proti 1.x: `docs/CHANGELOG.md`, přechod: `docs/MIGRACE-1-NA-2.md`
 
 ## Externí reference
 - https://github.com/zukovVeliky/Web_FileManager
