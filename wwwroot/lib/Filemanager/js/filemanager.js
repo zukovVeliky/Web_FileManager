@@ -106,7 +106,7 @@
     function bindEvents() {
         el.up.addEventListener('click', () => navigateUp());
         el.refresh.addEventListener('click', () => loadEntries(state.currentPath));
-        el.newFolder.addEventListener('click', () => createFolder());
+        el.newFolder.addEventListener('click', () => createFolder().catch(showError));
         el.upload.addEventListener('click', () => el.fileInput.click());
         el.viewDetails.addEventListener('click', () => setViewMode('details'));
         el.viewTilesSm.addEventListener('click', () => setViewMode('tiles-sm'));
@@ -970,7 +970,7 @@
                 items.push({ sep: true });
             }
             if (!hasMultiSelection && isImageFile(target.name)) {
-                items.push({ id: 'preview', label: 'Nahled', icon: 'bi-eye' });
+                items.push({ id: 'preview', label: 'Náhled', icon: 'bi-eye' });
             }
             if (!hasMultiSelection && isTextFile(target.name)) {
                 items.push({ id: 'edit', label: 'Otevřít v editoru', icon: 'bi-file-text' });
@@ -1007,10 +1007,20 @@
                 event.stopPropagation();
 
                 const action = button.dataset.action;
-                await handleContextAction(action);
-                closeContextMenu();
+                try {
+                    await handleContextAction(action);
+                } catch (error) {
+                    // Server refusals (403/409 with a message) used to disappear as unhandled rejections.
+                    showError(error);
+                } finally {
+                    closeContextMenu();
+                }
             });
         }
+    }
+
+    function showError(error) {
+        alert(error && error.message ? error.message : 'Akce se nepodařila.');
     }
 
     async function handleContextAction(action) {
@@ -1263,7 +1273,7 @@
         const maxRetries = 2;
 
         await runWithConcurrency(fileList, maxParallel, async (file) => {
-            const progressId = createUploadProgressItem(`Nahravam ${file.name}`);
+            const progressId = createUploadProgressItem(`Nahrávám ${file.name}`);
             try {
                 let uploaded = false;
                 let lastMessage = 'Nahravani selhalo.';
@@ -1272,7 +1282,7 @@
                     const formData = new FormData();
                     formData.append('files', file);
                     const attemptLabel = attempt === 0
-                        ? `Nahravam ${file.name}`
+                        ? `Nahrávám ${file.name}`
                         : `Opakuji ${file.name} (${attempt}/${maxRetries})`;
                     updateUploadProgressLabel(progressId, attemptLabel);
 
@@ -1320,7 +1330,7 @@
         if (failed.length > 0) {
             const lines = failed.slice(0, 6).map((x) => `- ${x.name}: ${x.message}`);
             const rest = failed.length > 6 ? `\n...a dalsich ${failed.length - 6} souboru.` : '';
-            alert(`Selhalo ${failed.length} souboru:\n${lines.join('\n')}${rest}`);
+            alert(`Nepodařilo se nahrát ${failed.length} soub.:\n${lines.join('\n')}${rest}`);
         }
     }
 
@@ -1432,7 +1442,7 @@
             return null;
         }
 
-        labelElement.textContent = label || 'Nahravam soubory...';
+        labelElement.textContent = label || 'Nahrávám soubory…';
         el.uploadProgressStack.prepend(item);
         state.uploads.items.set(id, {
             root: item,
@@ -1453,7 +1463,7 @@
         item.bar.classList.remove('error');
         if (typeof percent !== 'number' || Number.isNaN(percent)) {
             item.bar.classList.add('indeterminate');
-            item.value.textContent = 'Prenasim...';
+            item.value.textContent = 'Přenáším…';
             return;
         }
 
@@ -1586,7 +1596,7 @@
 
         const src = entry.url ? entry.url : buildPreviewUrl(entry);
         if (!src) {
-            alert('Nahled obrazku neni dostupny.');
+            alert('Náhled obrázku není dostupný.');
             return;
         }
 
@@ -1612,7 +1622,7 @@
             }
         };
         el.previewImage.onerror = () => {
-            if (el.previewMetaResolution) el.previewMetaResolution.textContent = 'Nelze nacist';
+            if (el.previewMetaResolution) el.previewMetaResolution.textContent = 'Nelze načíst';
             if (el.previewMetaAspect) el.previewMetaAspect.textContent = '-';
         };
         el.previewImage.src = src;
@@ -1651,11 +1661,11 @@
         }
 
         if (el.previewMetaResolution) {
-            el.previewMetaResolution.textContent = 'Nacitam...';
+            el.previewMetaResolution.textContent = 'Načítám…';
         }
 
         if (el.previewMetaAspect) {
-            el.previewMetaAspect.textContent = 'Nacitam...';
+            el.previewMetaAspect.textContent = 'Načítám…';
         }
 
         if (el.previewMetaSize) {
@@ -1743,7 +1753,7 @@
             return;
         }
 
-        ace.config.set('basePath', '/Lib/Filemanager/ace');
+        ace.config.set('basePath', '/lib/Filemanager/ace');
 
         state.editor.ace = ace.edit('rfm-editor');
         state.editor.ace.setTheme('ace/theme/chrome');
@@ -2027,18 +2037,30 @@
 
         const targetWindow = window.opener;
         if (!targetWindow || targetWindow.closed) {
-            alert('Rodicovske okno editoru neni dostupne.');
+            alert('Rodičovské okno editoru není dostupné.');
             return;
         }
 
         const imageUrl = entry.url ? new URL(entry.url, window.location.origin).href : '';
         if (!imageUrl) {
-            alert('Nepodarilo se ziskat URL souboru.');
+            alert('Nepodařilo se získat URL souboru.');
             return;
         }
 
         const callbackName = state.picker.callback || 'ZachyceniURLCKeditor';
-        const callback = targetWindow[callbackName];
+        if (!isSafeCallbackName(callbackName)) {
+            alert(`Název funkce ${callbackName} není povolený.`);
+            return;
+        }
+
+        let callback;
+        try {
+            callback = targetWindow[callbackName];
+        } catch {
+            // The opener is another site: its functions are not reachable (and must not be).
+            callback = null;
+        }
+
         if (typeof callback !== 'function') {
             alert(`Funkce ${callbackName} nebyla v editoru nalezena.`);
             return;
@@ -2046,6 +2068,19 @@
 
         callback(imageUrl, entry.name);
         window.close();
+    }
+
+    // The callback comes from the URL. Only a plain function name is accepted, and never a built-in that runs or
+    // navigates (eval, Function, setTimeout, open, …): a crafted picker link must not turn a file URL into code.
+    const FORBIDDEN_CALLBACKS = new Set([
+        'eval', 'Function', 'setTimeout', 'setInterval', 'open', 'close', 'alert', 'confirm', 'prompt',
+        'postMessage', 'fetch', 'importScripts', 'execScript', 'location', 'constructor', '__proto__', 'prototype'
+    ]);
+
+    function isSafeCallbackName(name) {
+        return typeof name === 'string'
+            && /^[A-Za-z_$][A-Za-z0-9_$]{0,99}$/.test(name)
+            && !FORBIDDEN_CALLBACKS.has(name);
     }
 
     function setDropTargetIndicator(element) {
@@ -2097,31 +2132,35 @@
             return;
         }
 
-        if (!copyMode) {
-            for (const dir of payload.entries.filter((x) => x.isDirectory)) {
-                const sourceDirPath = normalizeRelative(dir.relativePath);
-                if (normalizedTarget === sourceDirPath || normalizedTarget.startsWith(`${sourceDirPath}/`)) {
-                    alert('Nelze přesunout složku do sebe sama.');
-                    resetDragState();
-                    return;
-                }
+        // Copying a folder into itself is refused as well (the server refuses both since 2.1.0).
+        for (const dir of payload.entries.filter((x) => x.isDirectory)) {
+            const sourceDirPath = normalizeRelative(dir.relativePath);
+            if (normalizedTarget === sourceDirPath || normalizedTarget.startsWith(`${sourceDirPath}/`)) {
+                alert(copyMode ? 'Nelze kopírovat složku do sebe sama.' : 'Nelze přesunout složku do sebe sama.');
+                resetDragState();
+                return;
             }
         }
 
-        await api('/api/filemanager/copy', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-                sourcePath: payload.sourcePath,
-                targetPath: normalizedTarget,
-                fileNames: payload.fileNames,
-                directoryNames: payload.directoryNames,
-                move: !copyMode,
-                root: state.root || null
-            })
-        });
+        try {
+            await api('/api/filemanager/copy', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                    sourcePath: payload.sourcePath,
+                    targetPath: normalizedTarget,
+                    fileNames: payload.fileNames,
+                    directoryNames: payload.directoryNames,
+                    move: !copyMode,
+                    root: state.root || null
+                })
+            });
+        } catch (error) {
+            alert(error && error.message ? error.message : (copyMode ? 'Kopírování selhalo.' : 'Přesun selhal.'));
+        } finally {
+            resetDragState();
+        }
 
-        resetDragState();
         await loadEntries(state.currentPath);
     }
 

@@ -13,6 +13,9 @@ public static class FileManagerSetup
     /// </summary>
     public const string PolicyName = "WebFileManager";
 
+    /// <summary>Version of the component (semantic versioning; the API contract changes only with a major version).</summary>
+    public const string Version = "2.1.0";
+
     /// <summary>
     /// Registers the file manager service, the component settings (components.settings.json) and the policy
     /// <see cref="PolicyName"/>, and protects the page /FileManager with it. The host still calls

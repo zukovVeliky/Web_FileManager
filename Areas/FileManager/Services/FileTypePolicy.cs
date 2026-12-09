@@ -25,12 +25,45 @@ public static class FileTypePolicy
         "txt", "md", "csv", "tsv", "log", "json"
     };
 
+    /// <summary>All extensions that may be stored, sorted (for the info endpoint and documentation).</summary>
+    public static IReadOnlyList<string> AllowedExtensionList { get; } = AllowedExtensions.Order(StringComparer.Ordinal).ToArray();
+
+    /// <summary>Extensions the built-in text editor may save, sorted.</summary>
+    public static IReadOnlyList<string> EditableTextExtensionList { get; } = EditableTextExtensions.Order(StringComparer.Ordinal).ToArray();
+
     public static bool IsAllowed(string? fileName) => AllowedExtensions.Contains(ExtensionOf(fileName));
 
     public static bool IsEditableText(string? fileName) => EditableTextExtensions.Contains(ExtensionOf(fileName));
 
     public static string RejectionMessage(string? fileName)
         => $"Soubor '{Path.GetFileName(fileName)}' má nepovolený typ. Povolené jsou obrázky (bez SVG), dokumenty, audio, video a ZIP.";
+
+    /// <summary>Raster images: they are previewed and their content is checked on upload.</summary>
+    public static readonly IReadOnlySet<string> ImageExtensions = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+    {
+        "jpg", "jpeg", "png", "gif", "webp", "bmp"
+    };
+
+    /// <summary>How many leading bytes <see cref="ContentMatchesExtension"/> needs.</summary>
+    public const int SniffLength = 16;
+
+    /// <summary>
+    /// A file with an image extension must start like a raster image (JPEG, PNG, GIF, WebP or BMP; a PNG named .jpg is
+    /// fine). An HTML page or script renamed to .jpg is refused: some browsers and proxies still guess the type from
+    /// the content. Other types are not checked.
+    /// </summary>
+    public static bool ContentMatchesExtension(string? fileName, ReadOnlySpan<byte> header)
+        => !ImageExtensions.Contains(ExtensionOf(fileName)) || LooksLikeRasterImage(header);
+
+    public static string ContentRejectionMessage(string? fileName)
+        => $"Soubor '{Path.GetFileName(fileName)}' nemá obsah obrázku, který odpovídá jeho příponě.";
+
+    private static bool LooksLikeRasterImage(ReadOnlySpan<byte> h)
+        => h.StartsWith((ReadOnlySpan<byte>)[0xFF, 0xD8, 0xFF])                                    // JPEG
+           || h.StartsWith((ReadOnlySpan<byte>)[0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A])   // PNG
+           || h.StartsWith("GIF87a"u8) || h.StartsWith("GIF89a"u8)                                 // GIF
+           || (h.Length >= 12 && h.StartsWith("RIFF"u8) && h.Slice(8, 4).SequenceEqual("WEBP"u8))  // WebP
+           || h.StartsWith("BM"u8);                                                                // BMP
 
     private static string ExtensionOf(string? fileName)
         => Path.GetExtension(Path.GetFileName(fileName ?? string.Empty)).TrimStart('.');

@@ -1,0 +1,27 @@
+<Project Sdk="Microsoft.NET.Sdk.Web">
+
+  <!--
+    Demo host for development and trying the component out. It links the component's files from the repository root
+    instead of copying them, so a change in Areas/FileManager or wwwroot/lib/Filemanager is visible after a rebuild.
+    A real host copies the three items as README.md describes.
+  -->
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <NoWarn>$(NoWarn);CA1416</NoWarn>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Compile Include="..\..\Areas\FileManager\**\*.cs" Link="Areas\FileManager\%(RecursiveDir)%(Filename)%(Extension)" />
+    <Content Include="..\..\Areas\FileManager\**\*.cshtml" Link="Areas\FileManager\%(RecursiveDir)%(Filename)%(Extension)" />
+    <None Include="..\..\components.settings.json" Link="components.settings.json" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <PackageReference Include="SkiaSharp" Version="3.119.2" />
+    <PackageReference Include="SkiaSharp.NativeAssets.Linux.NoDependencies" Version="3.119.2" />
+    <PackageReference Include="PDFtoImage" Version="5.2.1" />
+  </ItemGroup>
+
+</Project>

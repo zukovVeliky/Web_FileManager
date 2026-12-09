@@ -1,0 +1,93 @@
+{
+  "$comment": "Frozen public contract of Web_FileManager. Anything listed here must not be renamed, removed or change meaning within major version 2. Additions are allowed. Checked by tests/WebFileManager.Tests/ContractTests.cs. Human description: docs/KONTRAKT.md.",
+  "contractVersion": 2,
+  "componentVersion": "2.1.0",
+  "page": {
+    "route": "/FileManager",
+    "area": "FileManager",
+    "instanceId": "main-filemanager-page",
+    "queryAliases": {
+      "picker": ["picker", "select"],
+      "onlyImages": ["onlyImages", "onlyIMG"],
+      "allowExt": ["allowExt", "extensions"],
+      "root": ["root", "setPath", "r"],
+      "callback": ["callback", "f"]
+    },
+    "defaultCallback": "ZachyceniURLCKeditor",
+    "callbackSignature": "window.opener[callback](absoluteUrl, fileName)",
+    "valueEncoding": "plain text or 'b64:' + base64url(utf8)"
+  },
+  "api": {
+    "basePath": "/api/filemanager",
+    "authorizationPolicy": "WebFileManager",
+    "endpoints": [
+      { "method": "GET", "path": "list", "query": ["path", "root"], "response": "[{ name, relativePath, isDirectory, size, modified, url }]" },
+      { "method": "POST", "path": "create-folder", "body": "CreateFolderRequest", "response": "200" },
+      { "method": "POST", "path": "rename", "body": "RenameRequest", "response": "200 | 400 | 409" },
+      { "method": "POST", "path": "delete", "body": "DeleteRequest", "response": "200 | 400" },
+      { "method": "POST", "path": "delete-multiple", "body": "DeleteMultipleRequest", "response": "200" },
+      { "method": "POST", "path": "copy", "body": "CopyRequest", "response": "200" },
+      { "method": "POST", "path": "zip", "body": "ZipRequest", "response": "{ zipName }" },
+      { "method": "POST", "path": "unzip", "body": "UnzipRequest", "response": "200 | 400" },
+      { "method": "POST", "path": "upload", "query": ["path", "root", "onlyImages", "onlyIMG", "allowExt", "extensions"], "body": "multipart/form-data, field 'files'", "response": "{ uploaded: [{ fileName, url, relativePath }] }" },
+      { "method": "GET", "path": "thumbnail", "query": ["path", "fileName", "root"], "response": "image/jpeg (or the raster image itself)" },
+      { "method": "POST", "path": "save-text", "body": "SaveTextRequest", "response": "{ success }" },
+      { "method": "POST", "path": "web-image", "body": "ExportPdfJpgRequest", "response": "{ fileName, url, relativePath, sourceBytes, bytes, width, height }" },
+      { "method": "POST", "path": "export-pdf-jpg", "body": "ExportPdfJpgRequest", "response": "{ fileName, url, relativePath }" },
+      { "method": "GET", "path": "info", "since": "2.1.0", "response": "{ version, maxUploadBytes, maxSaveTextBytes, maxZipEntries, maxZipUncompressedBytes, allowedExtensions, imageExtensions, editableTextExtensions, defaultRoot }" }
+    ],
+    "requestBodies": {
+      "CreateFolderRequest": ["path", "folderName", "root"],
+      "RenameRequest": ["path", "newName", "isDirectory", "root"],
+      "DeleteRequest": ["path", "isDirectory", "root"],
+      "DeleteMultipleRequest": ["path", "fileNames", "directoryNames", "root"],
+      "CopyRequest": ["sourcePath", "targetPath", "fileNames", "directoryNames", "move", "root"],
+      "ZipRequest": ["path", "fileNames", "directoryNames", "root"],
+      "UnzipRequest": ["path", "zipFileName", "root"],
+      "ExportPdfJpgRequest": ["path", "fileName", "root"],
+      "SaveTextRequest": ["path", "fileName", "content", "root"]
+    },
+    "errorBody": "{ message }",
+    "statusCodes": {
+      "400": "invalid input, item not found, disallowed extension on upload, invalid data (ZIP limits, file too large to convert)",
+      "401": "not signed in",
+      "403": "policy not met, path or root outside allowed folders, disallowed file type or name, request from another site",
+      "409": "target name already exists (since 2.1.0, rename)",
+      "500": "unexpected error, details only in the log"
+    }
+  },
+  "dotnet": {
+    "namespaces": ["WebFileManager.Controllers", "WebFileManager.Services", "WebFileManager.Services.ComponentSettings", "WebFileManager.Services.Imaging", "WebFileManager.Areas.FileManager.Pages"],
+    "registration": [
+      "IServiceCollection AddWebFileManager(this IServiceCollection, Action<AuthorizationPolicyBuilder>? policy = null)",
+      "IServiceCollection AddFileManagerRoot(this IServiceCollection, FileManagerRoot root)"
+    ],
+    "types": {
+      "WebFileManager.Services.FileManagerSetup": ["PolicyName"],
+      "WebFileManager.Services.FileManagerRoot": ["Path", "ShrinkImages", "MaxDimension"],
+      "WebFileManager.Services.FileManagerRoots": ["DefaultRoot", "AddFileManagerRoot", "All", "Normalize"],
+      "WebFileManager.Services.FileTypePolicy": ["IsAllowed", "IsEditableText", "RejectionMessage"],
+      "WebFileManager.Services.CustomFileManagerService": [
+        "ListAsync", "CreateFolderAsync", "DeleteAsync", "RenameAsync", "UploadAsync", "UploadWithResultAsync",
+        "GetParent", "BuildFileUrl", "DeleteMultipleAsync", "CopyAsync", "CreateZipAsync", "ExtractZipAsync",
+        "GetImageThumbnailAsync", "ConvertDocxToTempPdfAsync", "ExportPdfFirstPageToJpgAsync", "CanMakeWebImage",
+        "CreateWebImageAsync", "WebImageJpeg", "PdfPageJpeg", "DeleteTempRelativeFileAsync", "GetFileExtension",
+        "IsImageFile", "GetAbsolutePathForRead", "GetAbsolutePathForWrite",
+        "WebImageLongEdge", "WebImageQuality", "ExportLongEdge", "ExportQuality"
+      ],
+      "WebFileManager.Services.FileManagerEntry": ["Name", "RelativePath", "IsDirectory", "Size", "Modified", "Url"],
+      "WebFileManager.Services.UploadStoredFileInfo": ["FileName", "Url", "RelativePath"],
+      "WebFileManager.Services.WebImageResult": ["FileName", "Url", "RelativePath", "SourceBytes", "Bytes", "Width", "Height"]
+    }
+  },
+  "files": {
+    "copyIntoHost": ["Areas/FileManager", "wwwroot/lib/Filemanager", "components.settings.json"],
+    "staticBasePath": "/lib/Filemanager",
+    "defaultRootFolder": "media/soubory",
+    "readOnlyRootPrefixes": ["lib"],
+    "settingsFile": "components.settings.json"
+  },
+  "configuration": {
+    "UploadLimits:MaxRequestBodyBytes": "long, default 2147483648"
+  }
+}

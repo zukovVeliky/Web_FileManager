@@ -1,0 +1,33 @@
+@page
+@{
+    ViewData["Title"] = "Úvod";
+}
+<h1 class="h3">Web_FileManager – ukázkový hostitel</h1>
+<p>Jen pro vývoj a vyzkoušení. Přihlášení <code>/login</code> pustí kohokoli jako editora.</p>
+<ul>
+    <li><a href="/FileManager">Správce souborů</a> (výchozí složka <code>wwwroot/media/soubory</code>)</li>
+    <li><a href="/FileManager?root=media/events">Registrovaná složka <code>media/events</code></a> (fotky v podsložce <code>gallery</code> se zmenší a očistí od metadat)</li>
+    <li><a href="/FileManager?root=lib">Složka <code>lib</code> jen pro čtení</a></li>
+</ul>
+
+<h2 class="h5 mt-4">Picker</h2>
+<div class="input-group" style="max-width: 640px">
+    <input id="obrazek" class="form-control" placeholder="URL vybraného obrázku" />
+    <button id="vybrat" class="btn btn-primary" type="button">Vybrat obrázek…</button>
+</div>
+<img id="nahled" alt="" class="mt-2" style="max-height: 160px" hidden />
+
+@section Scripts {
+<script>
+    window.ZachyceniURL_obrazek = (url, name) => {
+        document.querySelector('#obrazek').value = url;
+        const img = document.querySelector('#nahled');
+        img.src = url;
+        img.alt = name;
+        img.hidden = false;
+    };
+    document.querySelector('#vybrat').addEventListener('click', () => window.open(
+        '/FileManager?picker=1&onlyImages=1&allowExt=jpg,jpeg,png,webp&callback=ZachyceniURL_obrazek',
+        'FileManagerPicker', 'width=1280,height=820,resizable=yes,scrollbars=yes'));
+</script>
+}

@@ -1,14 +1,14 @@
 ﻿@page "/FileManager"
 @model WebFileManager.Areas.FileManager.Pages.FileManagerModel
 @{
-    ViewData["Title"] = Model.IsPickerMode ? "Vyber souboru" : "FileManager";
+    ViewData["Title"] = Model.IsPickerMode ? "Výběr souboru" : "FileManager";
     Layout = Model.IsPickerMode ? null : "/Pages/Shared/_Layout.cshtml";
 }
 
 @if (Model.IsPickerMode)
 {
     <script>
-        document.title = 'Vyber souboru';
+        document.title = 'Výběr souboru';
     </script>
 }
 
@@ -135,7 +135,7 @@
         <div class="rfm-image-preview-header">
             <div id="rfm-preview-title" class="rfm-image-preview-title"></div>
             <button id="rfm-preview-close" class="btn btn-sm btn-secondary" type="button">
-                <i class="bi bi-x-lg"></i> Zavrit
+                <i class="bi bi-x-lg"></i> Zavřít
             </button>
         </div>
         <div class="rfm-image-preview-body">
@@ -144,11 +144,11 @@
                     <img id="rfm-preview-image" class="rfm-image-preview-content" alt="" />
                 </div>
                 <aside class="rfm-image-preview-meta" aria-label="Informace o souboru">
-                    <div class="rfm-image-meta-row"><span>Format</span><strong id="rfm-preview-meta-format">-</strong></div>
-                    <div class="rfm-image-meta-row"><span>Rozliseni</span><strong id="rfm-preview-meta-resolution">-</strong></div>
-                    <div class="rfm-image-meta-row"><span>Pomer stran</span><strong id="rfm-preview-meta-aspect">-</strong></div>
+                    <div class="rfm-image-meta-row"><span>Formát</span><strong id="rfm-preview-meta-format">-</strong></div>
+                    <div class="rfm-image-meta-row"><span>Rozlišení</span><strong id="rfm-preview-meta-resolution">-</strong></div>
+                    <div class="rfm-image-meta-row"><span>Poměr stran</span><strong id="rfm-preview-meta-aspect">-</strong></div>
                     <div class="rfm-image-meta-row"><span>Velikost</span><strong id="rfm-preview-meta-size">-</strong></div>
-                    <div class="rfm-image-meta-row"><span>Zmeneno</span><strong id="rfm-preview-meta-modified">-</strong></div>
+                    <div class="rfm-image-meta-row"><span>Změněno</span><strong id="rfm-preview-meta-modified">-</strong></div>
                     <div class="rfm-image-meta-row"><span>Cesta</span><strong id="rfm-preview-meta-path">-</strong></div>
                 </aside>
             </div>
@@ -160,14 +160,14 @@
 {
     <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/bootstrap-icons@1.11.3/font/bootstrap-icons.min.css" />
     <link rel="stylesheet" href="~/lib/bootstrap/dist/css/bootstrap.min.css" />
-    <link rel="stylesheet" href="~/Lib/Filemanager/css/windows-filemanager.css" asp-append-version="true" />
-    <link rel="stylesheet" href="~/Lib/Filemanager/css/filemanager.css" asp-append-version="true" />
-    <link rel="stylesheet" href="~/Lib/Filemanager/css/code-editor.css" asp-append-version="true" />
-    <link rel="stylesheet" href="~/Lib/Filemanager/file-icon-vectors/file-icon-vectors.min.css" asp-append-version="true" />
+    <link rel="stylesheet" href="~/lib/Filemanager/css/windows-filemanager.css" asp-append-version="true" />
+    <link rel="stylesheet" href="~/lib/Filemanager/css/filemanager.css" asp-append-version="true" />
+    <link rel="stylesheet" href="~/lib/Filemanager/css/code-editor.css" asp-append-version="true" />
+    <link rel="stylesheet" href="~/lib/Filemanager/file-icon-vectors/file-icon-vectors.min.css" asp-append-version="true" />
 
     <script src="~/lib/jquery/dist/jquery.min.js"></script>
     <script src="~/lib/bootstrap/dist/js/bootstrap.bundle.min.js"></script>
-    <script src="~/Lib/Filemanager/ace/ace.js" asp-append-version="true"></script>
+    <script src="~/lib/Filemanager/ace/ace.js" asp-append-version="true"></script>
     <script>
         (function () {
             const defaults = {
@@ -269,19 +269,19 @@
             window.WebSocket = WrappedWebSocket;
         })();
     </script>
-    <script src="~/Lib/Filemanager/js/filemanager.js" asp-append-version="true"></script>
+    <script src="~/lib/Filemanager/js/filemanager.js" asp-append-version="true"></script>
 }
 else
 {
 @section Styles {
-    <link rel="stylesheet" href="~/Lib/Filemanager/css/windows-filemanager.css" asp-append-version="true" />
-    <link rel="stylesheet" href="~/Lib/Filemanager/css/filemanager.css" asp-append-version="true" />
-    <link rel="stylesheet" href="~/Lib/Filemanager/css/code-editor.css" asp-append-version="true" />
-    <link rel="stylesheet" href="~/Lib/Filemanager/file-icon-vectors/file-icon-vectors.min.css" asp-append-version="true" />
+    <link rel="stylesheet" href="~/lib/Filemanager/css/windows-filemanager.css" asp-append-version="true" />
+    <link rel="stylesheet" href="~/lib/Filemanager/css/filemanager.css" asp-append-version="true" />
+    <link rel="stylesheet" href="~/lib/Filemanager/css/code-editor.css" asp-append-version="true" />
+    <link rel="stylesheet" href="~/lib/Filemanager/file-icon-vectors/file-icon-vectors.min.css" asp-append-version="true" />
 }
 
 @section Scripts {
-    <script src="~/Lib/Filemanager/ace/ace.js" asp-append-version="true"></script>
+    <script src="~/lib/Filemanager/ace/ace.js" asp-append-version="true"></script>
     <script>
         (function () {
             const defaults = {
@@ -383,7 +383,7 @@ else
             window.WebSocket = WrappedWebSocket;
         })();
     </script>
-    <script src="~/Lib/Filemanager/js/filemanager.js" asp-append-version="true"></script>
+    <script src="~/lib/Filemanager/js/filemanager.js" asp-append-version="true"></script>
 }
 }
 

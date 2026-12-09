@@ -1,17 +1,41 @@
-﻿using System.IO.Compression;
-using System.Diagnostics;
+﻿using System.Diagnostics;
+using System.IO.Compression;
 using PDFtoImage;
 using WebFileManager.Services.Imaging;
 
-
 namespace WebFileManager.Services;
 
+/// <summary>
+/// File operations of the file manager. Every path from the client is resolved against a root folder under wwwroot
+/// and refused (<see cref="FileManagerAccessDeniedException"/>) when it leads outside of it. Item names are single
+/// path segments checked by <see cref="FileNameRules"/>; new files must pass <see cref="FileTypePolicy"/>.
+/// </summary>
 public class CustomFileManagerService
 {
-    private readonly IWebHostEnvironment _env;
-    private readonly ILogger<CustomFileManagerService>? _logger;
+    /// <summary>ZIP extraction: at most this many entries …</summary>
+    public const int MaxZipEntries = 10_000;
+
+    /// <summary>… and at most this many bytes after decompression (protection against ZIP bombs).</summary>
+    public const long MaxZipUncompressedBytes = 2L * 1024 * 1024 * 1024;
+
+    /// <summary>Thumbnails are made only from files up to this size; larger files get no thumbnail.</summary>
+    public const long ThumbnailMaxSourceBytes = 50L * 1024 * 1024;
+
     private const string DefaultRootFolder = FileManagerRoots.DefaultRoot;
     private static readonly string[] ReadOnlyRootPrefixes = ["lib"];
+    private static readonly HashSet<string> ThumbnailImageExtensions = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp"
+    };
+
+    /// <summary>
+    /// Decoding images and rendering PDF pages needs up to hundreds of MB each; a folder full of photos asks for
+    /// dozens of thumbnails at once. Only a few are made at the same time, the rest wait.
+    /// </summary>
+    private static readonly SemaphoreSlim ThumbnailSlots = new(Math.Clamp(Environment.ProcessorCount / 2, 1, 4));
+
+    private readonly IWebHostEnvironment _env;
+    private readonly ILogger<CustomFileManagerService>? _logger;
 
     /// <summary>Folders the file manager may write to: the default root and those registered by the host (FileManagerRoots).</summary>
     private readonly IReadOnlyList<FileManagerRoot> _koreny;
@@ -28,32 +52,31 @@ public class CustomFileManagerService
         var rootContext = ResolveRootContext(root);
         var safePath = NormalizeRelative(relativePath);
         var absolute = GetAbsolutePath(safePath, rootContext);
-        Directory.CreateDirectory(absolute);
 
         var entries = new List<FileManagerEntry>();
-        foreach (var dir in Directory.GetDirectories(absolute))
+        var directory = new DirectoryInfo(absolute);
+        if (!directory.Exists)
         {
-            var name = Path.GetFileName(dir);
-            entries.Add(new FileManagerEntry(
-                name,
-                CombineRelative(safePath, name),
-                true,
-                0,
-                Directory.GetLastWriteTimeUtc(dir),
-                null));
+            // Reading never creates folders (it used to, also in the read-only lib and through a plain GET).
+            return Task.FromResult(entries);
         }
 
-        foreach (var file in Directory.GetFiles(absolute))
+        foreach (var item in directory.EnumerateFileSystemInfos())
         {
-            var info = new FileInfo(file);
-            var name = info.Name;
-            entries.Add(new FileManagerEntry(
-                name,
-                CombineRelative(safePath, name),
-                false,
-                info.Length,
-                info.LastWriteTimeUtc,
-                BuildFileUrl(safePath, name, root)));
+            if (item is DirectoryInfo)
+            {
+                entries.Add(new FileManagerEntry(item.Name, CombineRelative(safePath, item.Name), true, 0, item.LastWriteTimeUtc, null));
+            }
+            else if (item is FileInfo file)
+            {
+                entries.Add(new FileManagerEntry(
+                    file.Name,
+                    CombineRelative(safePath, file.Name),
+                    false,
+                    file.Length,
+                    file.LastWriteTimeUtc,
+                    BuildFileUrl(rootContext, safePath, file.Name)));
+            }
         }
 
         entries = entries
@@ -66,15 +89,14 @@ public class CustomFileManagerService
 
     public Task CreateFolderAsync(string? relativePath, string folderName, string? root = null)
     {
-        var safeName = Path.GetFileName(folderName);
-        if (string.IsNullOrWhiteSpace(safeName))
+        if (string.IsNullOrWhiteSpace(folderName))
         {
             return Task.CompletedTask;
         }
 
         var rootContext = ResolveRootContext(root, requireWrite: true);
-        var safePath = NormalizeRelative(relativePath);
-        var absolute = GetAbsolutePath(CombineRelative(safePath, safeName), rootContext);
+        var basePath = GetAbsolutePath(NormalizeRelative(relativePath), rootContext);
+        var absolute = ResolveChild(basePath, folderName, rootContext, existing: false);
         Directory.CreateDirectory(absolute);
         return Task.CompletedTask;
     }
@@ -83,17 +105,18 @@ public class CustomFileManagerService
     {
         var rootContext = ResolveRootContext(root, requireWrite: true);
         var absolute = GetAbsolutePath(NormalizeRelative(relativePath), rootContext);
+        if (IsRootFolder(absolute, rootContext))
+        {
+            throw new FileManagerAccessDeniedException("Kořenovou složku správce souborů nelze smazat.");
+        }
+
         if (isDirectory)
         {
-            if (IsRootFolder(absolute, rootContext))
-            {
-                throw new UnauthorizedAccessException("Kořenovou složku správce souborů nelze smazat.");
-            }
-
             if (!Directory.Exists(absolute))
             {
                 return Task.FromResult(false);
             }
+
             Directory.Delete(absolute, true);
             return Task.FromResult(true);
         }
@@ -109,34 +132,44 @@ public class CustomFileManagerService
 
     public Task<bool> RenameAsync(string relativePath, string newName, bool isDirectory, string? root = null)
     {
-        var safeName = Path.GetFileName(newName);
-        if (string.IsNullOrWhiteSpace(safeName))
+        if (string.IsNullOrWhiteSpace(newName))
         {
             return Task.FromResult(false);
         }
 
+        var safeName = FileNameRules.Require(newName);
         if (!isDirectory && !FileTypePolicy.IsAllowed(safeName))
         {
-            throw new UnauthorizedAccessException(FileTypePolicy.RejectionMessage(safeName));
+            throw new FileManagerAccessDeniedException(FileTypePolicy.RejectionMessage(safeName));
         }
 
         var rootContext = ResolveRootContext(root, requireWrite: true);
-        var safePath = NormalizeRelative(relativePath);
-        var absolute = GetAbsolutePath(safePath, rootContext);
+        var absolute = GetAbsolutePath(NormalizeRelative(relativePath), rootContext);
+        if (IsRootFolder(absolute, rootContext))
+        {
+            throw new FileManagerAccessDeniedException("Kořenovou složku správce souborů nelze přejmenovat.");
+        }
+
         var parent = Path.GetDirectoryName(absolute) ?? rootContext.AbsolutePath;
-        var target = Path.Combine(parent, safeName);
+        var target = ResolveChild(parent, safeName, rootContext, existing: false);
+        var onlyCaseChanges = string.Equals(absolute, target, StringComparison.OrdinalIgnoreCase);
+        if (string.Equals(absolute, target, StringComparison.Ordinal))
+        {
+            return Task.FromResult(isDirectory ? Directory.Exists(absolute) : File.Exists(absolute));
+        }
 
         if (isDirectory)
         {
-            if (IsRootFolder(absolute, rootContext))
-            {
-                throw new UnauthorizedAccessException("Kořenovou složku správce souborů nelze přejmenovat.");
-            }
-
             if (!Directory.Exists(absolute))
             {
                 return Task.FromResult(false);
             }
+
+            if (!onlyCaseChanges && (Directory.Exists(target) || File.Exists(target)))
+            {
+                throw new FileManagerConflictException($"Položka s názvem '{safeName}' už existuje.");
+            }
+
             Directory.Move(absolute, target);
             return Task.FromResult(true);
         }
@@ -144,6 +177,11 @@ public class CustomFileManagerService
         if (!File.Exists(absolute))
         {
             return Task.FromResult(false);
+        }
+
+        if (!onlyCaseChanges && (Directory.Exists(target) || File.Exists(target)))
+        {
+            throw new FileManagerConflictException($"Položka s názvem '{safeName}' už existuje.");
         }
 
         File.Move(absolute, target);
@@ -158,26 +196,43 @@ public class CustomFileManagerService
 
     public async Task<UploadStoredFileInfo?> UploadWithResultAsync(string? relativePath, Stream content, string fileName, string? root = null)
     {
-        var safeName = Path.GetFileName(fileName);
-        if (string.IsNullOrWhiteSpace(safeName))
+        if (string.IsNullOrWhiteSpace(Path.GetFileName(fileName ?? string.Empty)))
         {
             return null;
         }
 
+        var safeName = FileNameRules.Require(fileName);
         if (!FileTypePolicy.IsAllowed(safeName))
         {
-            throw new UnauthorizedAccessException(FileTypePolicy.RejectionMessage(safeName));
+            throw new FileManagerAccessDeniedException(FileTypePolicy.RejectionMessage(safeName));
         }
 
         var rootContext = ResolveRootContext(root, requireWrite: true);
         var safePath = NormalizeRelative(relativePath);
         var folder = GetAbsolutePath(safePath, rootContext);
         Directory.CreateDirectory(folder);
-        var target = GetUniqueFilePath(folder, safeName);
 
-        await using (var targetStream = File.Create(target))
+        // The first bytes decide whether an "image" really is one (an HTML page renamed to .jpg is refused).
+        var header = new byte[FileTypePolicy.SniffLength];
+        var headerLength = await ReadAtMostAsync(content, header);
+        if (!FileTypePolicy.ContentMatchesExtension(safeName, header.AsSpan(0, headerLength)))
         {
-            await content.CopyToAsync(targetStream);
+            throw new FileManagerAccessDeniedException(FileTypePolicy.ContentRejectionMessage(safeName));
+        }
+
+        var (target, targetStream) = CreateUniqueFile(folder, safeName);
+        try
+        {
+            await using (targetStream)
+            {
+                await targetStream.WriteAsync(header.AsMemory(0, headerLength));
+                await content.CopyToAsync(targetStream);
+            }
+        }
+        catch
+        {
+            TryDeleteFile(target);
+            throw;
         }
 
         // Only after the file is closed: it used to run while the upload was still open, failed on the locked file and
@@ -187,7 +242,7 @@ public class CustomFileManagerService
         var finalName = Path.GetFileName(target);
         return new UploadStoredFileInfo(
             finalName,
-            BuildFileUrl(safePath, finalName, root),
+            BuildFileUrl(rootContext, safePath, finalName),
             CombineRelative(safePath, finalName));
     }
 
@@ -204,12 +259,12 @@ public class CustomFileManagerService
     }
 
     public string BuildFileUrl(string? relativePath, string fileName, string? root = null)
+        => BuildFileUrl(ResolveRootContext(root), NormalizeRelative(relativePath), fileName);
+
+    private static string BuildFileUrl(RootContext rootContext, string safePath, string fileName)
     {
-        var rootContext = ResolveRootContext(root);
-        var safePath = NormalizeRelative(relativePath);
-        var combined = CombineRelative(safePath, fileName);
         var rootUrl = rootContext.UrlPath.Trim('/');
-        var rel = combined.Replace("\\", "/").Trim('/');
+        var rel = CombineRelative(safePath, fileName).Replace("\\", "/").Trim('/');
         if (string.IsNullOrWhiteSpace(rootUrl))
         {
             return string.IsNullOrWhiteSpace(rel) ? "/" : $"/{rel}";
@@ -220,15 +275,15 @@ public class CustomFileManagerService
 
     private RootContext ResolveRootContext(string? root, bool requireWrite = false)
     {
-        var defaultAbsolute = Path.GetFullPath(Path.Combine(_env.WebRootPath, DefaultRootFolder.Replace('/', Path.DirectorySeparatorChar)));
-        var defaultContext = new RootContext(defaultAbsolute, DefaultRootFolder);
-        var webRootAbsolute = Path.GetFullPath(_env.WebRootPath);
+        var webRootAbsolute = Path.GetFullPath(_env.WebRootPath).TrimEnd(Path.DirectorySeparatorChar);
+        var defaultContext = new RootContext(
+            Path.GetFullPath(Path.Combine(webRootAbsolute, DefaultRootFolder.Replace('/', Path.DirectorySeparatorChar))),
+            DefaultRootFolder);
 
         var normalizedRoot = NormalizeRootParameter(root);
         if (string.IsNullOrWhiteSpace(normalizedRoot))
         {
-            Directory.CreateDirectory(defaultContext.AbsolutePath);
-            return defaultContext;
+            return EnsureDefault(defaultContext);
         }
 
         var relativeRoot = normalizedRoot;
@@ -245,14 +300,12 @@ public class CustomFileManagerService
         // prefix check and then resolve to the whole wwwroot. A root outside wwwroot is refused, not silently replaced.
         var absoluteCandidate = Path.GetFullPath(
             Path.Combine(webRootAbsolute, relativeRoot.Replace('/', Path.DirectorySeparatorChar))).TrimEnd(Path.DirectorySeparatorChar);
-        var webRootTrimmed = webRootAbsolute.TrimEnd(Path.DirectorySeparatorChar);
-        if (!absoluteCandidate.Equals(webRootTrimmed, StringComparison.OrdinalIgnoreCase)
-            && !absoluteCandidate.StartsWith(webRootTrimmed + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
+        if (!IsSameOrInside(absoluteCandidate, webRootAbsolute))
         {
-            throw new UnauthorizedAccessException("Zvolený kořen vede mimo web.");
+            throw new FileManagerAccessDeniedException("Zvolená kořenová složka vede mimo web.");
         }
 
-        relativeRoot = Path.GetRelativePath(webRootTrimmed, absoluteCandidate).Replace('\\', '/');
+        relativeRoot = Path.GetRelativePath(webRootAbsolute, absoluteCandidate).Replace('\\', '/');
         if (relativeRoot == ".")
         {
             relativeRoot = string.Empty;
@@ -264,58 +317,88 @@ public class CustomFileManagerService
         {
             if (requireWrite && !normalizedRoot.Equals("wwwroot", StringComparison.OrdinalIgnoreCase))
             {
-                throw new UnauthorizedAccessException("Zapis do zvoleneho root neni povolen.");
+                throw new FileManagerAccessDeniedException("Zápis do zvolené kořenové složky není povolen.");
             }
 
-            Directory.CreateDirectory(defaultContext.AbsolutePath);
-            return defaultContext;
+            return EnsureDefault(defaultContext);
         }
 
         if (!IsRootAllowed(relativeRoot, allowReadOnly: !requireWrite))
         {
             if (requireWrite)
             {
-                throw new UnauthorizedAccessException("Zapis do zvoleneho root neni povolen.");
+                throw new FileManagerAccessDeniedException("Zápis do zvolené kořenové složky není povolen.");
             }
 
-            Directory.CreateDirectory(defaultContext.AbsolutePath);
-            return defaultContext;
+            return EnsureDefault(defaultContext);
         }
 
-        // If requested root does not exist (or is not a directory), fallback to default root.
-        if (!Directory.Exists(absoluteCandidate))
+        var context = new RootContext(absoluteCandidate, relativeRoot.Trim('/'));
+        if (Directory.Exists(absoluteCandidate))
         {
-            if (requireWrite)
-            {
-                Directory.CreateDirectory(absoluteCandidate);
-                return new RootContext(absoluteCandidate, relativeRoot.Replace("\\", "/").Trim('/'));
-            }
-
-            Directory.CreateDirectory(defaultContext.AbsolutePath);
-            return defaultContext;
+            return context;
         }
 
-        return new RootContext(absoluteCandidate, relativeRoot.Replace("\\", "/").Trim('/'));
+        if (requireWrite)
+        {
+            Directory.CreateDirectory(absoluteCandidate);
+            return context;
+        }
+
+        // A registered (writable) root that does not exist yet is shown empty; it is created by the first write.
+        // Only an unknown read-only folder falls back to the default root, as before.
+        return IsRootAllowed(relativeRoot, allowReadOnly: false) ? context : EnsureDefault(defaultContext);
+    }
+
+    private static RootContext EnsureDefault(RootContext defaultContext)
+    {
+        if (!Directory.Exists(defaultContext.AbsolutePath))
+        {
+            Directory.CreateDirectory(defaultContext.AbsolutePath);
+        }
+
+        return defaultContext;
     }
 
     /// <summary>
     /// The absolute path of a path inside the root. A path outside the root is refused. It used to fall back to the root
     /// itself, and because the default root ("media/soubory") kept its forward slash, every subfolder of it fell back too:
-    /// deleting a subfolder deleted the whole media/soubory (found and fixed 2026-11-19).
+    /// deleting a subfolder deleted the whole media/soubory.
     /// </summary>
     private string GetAbsolutePath(string relativePath, RootContext? rootContext = null)
     {
         var context = rootContext ?? ResolveRootContext(null);
         var root = Path.GetFullPath(context.AbsolutePath).TrimEnd(Path.DirectorySeparatorChar);
         var combined = Path.GetFullPath(Path.Combine(root, relativePath)).TrimEnd(Path.DirectorySeparatorChar);
-        if (combined.Equals(root, StringComparison.OrdinalIgnoreCase)
-            || combined.StartsWith(root + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
+        if (IsSameOrInside(combined, root))
         {
             return combined;
         }
 
-        throw new UnauthorizedAccessException("Cesta vede mimo povolenou složku.");
+        throw new FileManagerAccessDeniedException("Cesta vede mimo povolenou složku.");
     }
+
+    /// <summary>
+    /// An item <paramref name="name"/> directly in <paramref name="folder"/>. Names like ".." used to be combined as they
+    /// were: delete-multiple with directoryNames [".."] deleted the parent of the root (e.g. all of wwwroot/media), copy
+    /// and zip read it.
+    /// </summary>
+    private static string ResolveChild(string folder, string? name, RootContext context, bool existing)
+    {
+        var segment = existing ? FileNameRules.RequireExisting(name) : FileNameRules.Require(name);
+        var combined = Path.GetFullPath(Path.Combine(folder, segment)).TrimEnd(Path.DirectorySeparatorChar);
+        var root = Path.GetFullPath(context.AbsolutePath).TrimEnd(Path.DirectorySeparatorChar);
+        if (!combined.StartsWith(root + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
+        {
+            throw new FileManagerAccessDeniedException("Cesta vede mimo povolenou složku.");
+        }
+
+        return combined;
+    }
+
+    private static bool IsSameOrInside(string path, string folder)
+        => path.Equals(folder, StringComparison.OrdinalIgnoreCase)
+           || path.StartsWith(folder + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase);
 
     private static bool IsRootFolder(string absolute, RootContext context)
         => string.Equals(
@@ -330,8 +413,7 @@ public class CustomFileManagerService
             return string.Empty;
         }
 
-        var trimmed = relativePath.Replace("\\", "/").Trim('/');
-        return trimmed;
+        return relativePath.Replace("\\", "/").Trim('/');
     }
 
     private static string CombineRelative(string basePath, string name)
@@ -353,6 +435,8 @@ public class CustomFileManagerService
 
         var value = root.Trim();
 
+        // Historical clients sent the root as plain Base64. Only a value that decodes to valid UTF-8 made of
+        // path characters is taken as Base64, so a folder name like "fotky123" stays what it is.
         var isLikelyBase64 = value.Length >= 8
             && value.Length % 4 == 0
             && System.Text.RegularExpressions.Regex.IsMatch(value, "^[A-Za-z0-9+/]+={0,2}$");
@@ -362,7 +446,7 @@ public class CustomFileManagerService
             try
             {
                 var decodedBytes = Convert.FromBase64String(value);
-                var decoded = System.Text.Encoding.UTF8.GetString(decodedBytes);
+                var decoded = new System.Text.UTF8Encoding(false, throwOnInvalidBytes: true).GetString(decodedBytes);
                 if (!string.IsNullOrWhiteSpace(decoded)
                     && System.Text.RegularExpressions.Regex.IsMatch(decoded, "^[\\w\\s./\\\\\\-\\u00C0-\\u024F]+$"))
                 {
@@ -381,22 +465,69 @@ public class CustomFileManagerService
     private static string GetUniqueFilePath(string folder, string fileName)
     {
         var target = Path.Combine(folder, fileName);
-        if (!File.Exists(target))
+        if (!File.Exists(target) && !Directory.Exists(target))
         {
             return target;
         }
 
         var name = Path.GetFileNameWithoutExtension(fileName);
         var ext = Path.GetExtension(fileName);
-        var i = 1;
-        while (true)
+        for (var i = 1; ; i++)
         {
             var candidate = Path.Combine(folder, $"{name}-{i}{ext}");
-            if (!File.Exists(candidate))
+            if (!File.Exists(candidate) && !Directory.Exists(candidate))
             {
                 return candidate;
             }
-            i++;
+        }
+    }
+
+    /// <summary>
+    /// Creates a new file with a free name (name.ext, name-1.ext, …). CreateNew makes two uploads of the same name at the
+    /// same time end in two files; with File.Create the second one overwrote the first.
+    /// </summary>
+    private static (string Path, FileStream Stream) CreateUniqueFile(string folder, string fileName)
+    {
+        for (var attempt = 0; ; attempt++)
+        {
+            var target = GetUniqueFilePath(folder, fileName);
+            try
+            {
+                return (target, new FileStream(target, FileMode.CreateNew, FileAccess.Write, FileShare.None, 81920, useAsync: true));
+            }
+            catch (IOException) when (attempt < 20 && File.Exists(target))
+            {
+                // Somebody else took the name in the meantime: try the next one.
+            }
+        }
+    }
+
+    private static async Task<int> ReadAtMostAsync(Stream stream, byte[] buffer)
+    {
+        var total = 0;
+        while (total < buffer.Length)
+        {
+            var read = await stream.ReadAsync(buffer.AsMemory(total));
+            if (read == 0)
+            {
+                break;
+            }
+
+            total += read;
+        }
+
+        return total;
+    }
+
+    private void TryDeleteFile(string path)
+    {
+        try
+        {
+            File.Delete(path);
+        }
+        catch (Exception ex)
+        {
+            _logger?.LogWarning(ex, "Incomplete file could not be deleted: {Path}", path);
         }
     }
 
@@ -443,7 +574,6 @@ public class CustomFileManagerService
         }
     }
 
-
     private static string SlugifyFileName(string? value)
     {
         if (string.IsNullOrWhiteSpace(value))
@@ -485,24 +615,23 @@ public class CustomFileManagerService
     public Task<bool> DeleteMultipleAsync(string? relativePath, List<string> fileNames, List<string> directoryNames, string? root = null)
     {
         var rootContext = ResolveRootContext(root, requireWrite: true);
-        var safePath = NormalizeRelative(relativePath);
-        var basePath = GetAbsolutePath(safePath, rootContext);
+        var basePath = GetAbsolutePath(NormalizeRelative(relativePath), rootContext);
 
-        foreach (var fileName in fileNames)
+        // All names are checked before anything is deleted.
+        var files = (fileNames ?? []).Where(n => !string.IsNullOrWhiteSpace(n)).Select(n => ResolveChild(basePath, n, rootContext, existing: true)).ToList();
+        var directories = (directoryNames ?? []).Where(n => !string.IsNullOrWhiteSpace(n)).Select(n => ResolveChild(basePath, n, rootContext, existing: true)).ToList();
+
+        foreach (var filePath in files)
         {
-            if (string.IsNullOrWhiteSpace(fileName)) continue;
-            var filePath = Path.Combine(basePath, Path.GetFileName(fileName));
             if (File.Exists(filePath))
             {
                 File.Delete(filePath);
             }
         }
 
-        foreach (var dirName in directoryNames)
+        foreach (var dirPath in directories)
         {
-            if (string.IsNullOrWhiteSpace(dirName)) continue;
-            var dirPath = Path.Combine(basePath, Path.GetFileName(dirName));
-            if (Directory.Exists(dirPath) && dirPath != rootContext.AbsolutePath)
+            if (Directory.Exists(dirPath) && !IsRootFolder(dirPath, rootContext))
             {
                 Directory.Delete(dirPath, true);
             }
@@ -516,115 +645,175 @@ public class CustomFileManagerService
         var rootContext = ResolveRootContext(root, requireWrite: true);
         var safePath = NormalizeRelative(relativePath);
         var sourceBase = GetAbsolutePath(safePath, rootContext);
-        
-        string targetBase;
-        if (targetPath is null)
-        {
-            // KopĂ­rovĂˇnĂ­ o ĂşroveĹ vĂ˝Ĺˇ
-            var parent = GetParent(safePath);
-            targetBase = GetAbsolutePath(parent, rootContext);
-        }
-        else
-        {
-            targetBase = GetAbsolutePath(NormalizeRelative(targetPath), rootContext);
-        }
+        var targetBase = targetPath is null
+            ? GetAbsolutePath(GetParent(safePath), rootContext) // one level up
+            : GetAbsolutePath(NormalizeRelative(targetPath), rootContext);
 
-        // KopĂ­rovĂˇnĂ­ adresĂˇĹ™ĹŻ
-        foreach (var dirName in directoryNames)
+        var directories = (directoryNames ?? []).Where(n => !string.IsNullOrWhiteSpace(n)).Select(n => ResolveChild(sourceBase, n, rootContext, existing: true)).ToList();
+        var files = (fileNames ?? []).Where(n => !string.IsNullOrWhiteSpace(n)).Select(n => ResolveChild(sourceBase, n, rootContext, existing: true)).ToList();
+
+        // A folder copied into itself or its own subfolder used to recurse until the stack overflowed, which ends the
+        // whole web application process; moved there, it deleted itself. Both are refused before anything changes.
+        foreach (var sourceDir in directories)
         {
-            if (string.IsNullOrWhiteSpace(dirName)) continue;
-            var sourceDir = Path.Combine(sourceBase, Path.GetFileName(dirName));
-            var targetDir = Path.Combine(targetBase, Path.GetFileName(dirName));
-            
-            if (Directory.Exists(sourceDir) && sourceDir != targetDir)
+            if (IsSameOrInside(targetBase, sourceDir))
             {
-                CopyDirectory(sourceDir, GetUniqueDirectoryPath(targetBase, Path.GetFileName(dirName)));
-                if (move)
-                {
-                    Directory.Delete(sourceDir, true);
-                }
+                throw new FileManagerAccessDeniedException("Složku nelze kopírovat ani přesunout do sebe sama.");
             }
         }
 
-        // KopĂ­rovĂˇnĂ­ souborĹŻ
-        foreach (var fileName in fileNames)
+        if (string.Equals(sourceBase, targetBase, StringComparison.OrdinalIgnoreCase))
         {
-            if (string.IsNullOrWhiteSpace(fileName)) continue;
-            var sourceFile = Path.Combine(sourceBase, Path.GetFileName(fileName));
-            var targetFile = Path.Combine(targetBase, Path.GetFileName(fileName));
-            
-            if (File.Exists(sourceFile) && sourceFile != targetFile)
+            // Same folder: nothing to do (as before).
+            return Task.FromResult(true);
+        }
+
+        Directory.CreateDirectory(targetBase);
+
+        foreach (var sourceDir in directories)
+        {
+            if (!Directory.Exists(sourceDir))
             {
-                var uniqueTarget = GetUniqueFilePath(targetBase, Path.GetFileName(fileName));
+                continue;
+            }
+
+            var targetDir = GetUniqueDirectoryPath(targetBase, Path.GetFileName(sourceDir));
+            if (move && TryMoveDirectory(sourceDir, targetDir))
+            {
+                continue;
+            }
+
+            CopyDirectory(sourceDir, targetDir);
+            if (move)
+            {
+                Directory.Delete(sourceDir, true);
+            }
+        }
+
+        foreach (var sourceFile in files)
+        {
+            if (!File.Exists(sourceFile))
+            {
+                continue;
+            }
+
+            var uniqueTarget = GetUniqueFilePath(targetBase, Path.GetFileName(sourceFile));
+            if (move)
+            {
+                File.Move(sourceFile, uniqueTarget);
+            }
+            else
+            {
                 File.Copy(sourceFile, uniqueTarget);
-                if (move)
-                {
-                    File.Delete(sourceFile);
-                }
             }
         }
 
         return Task.FromResult(true);
     }
 
+    private static bool TryMoveDirectory(string source, string target)
+    {
+        try
+        {
+            Directory.Move(source, target);
+            return true;
+        }
+        catch (IOException)
+        {
+            // Different volume or similar: copy and delete instead.
+            return false;
+        }
+    }
+
     public Task<string> CreateZipAsync(string? relativePath, List<string> fileNames, List<string> directoryNames, string? root = null)
     {
         var rootContext = ResolveRootContext(root, requireWrite: true);
-        var safePath = NormalizeRelative(relativePath);
-        var basePath = GetAbsolutePath(safePath, rootContext);
-        var zipName = $"Zip_{DateTime.Now:yyyy_MM_dd_HHmmss}.zip";
-        var zipPath = GetUniqueFilePath(basePath, zipName);
+        var basePath = GetAbsolutePath(NormalizeRelative(relativePath), rootContext);
+        var files = (fileNames ?? []).Where(n => !string.IsNullOrWhiteSpace(n)).Select(n => ResolveChild(basePath, n, rootContext, existing: true)).ToList();
+        var directories = (directoryNames ?? []).Where(n => !string.IsNullOrWhiteSpace(n)).Select(n => ResolveChild(basePath, n, rootContext, existing: true)).ToList();
 
-        using var zip = ZipFile.Open(zipPath, ZipArchiveMode.Create);
-        
-        // PĹ™idĂˇnĂ­ souborĹŻ
-        foreach (var fileName in fileNames)
+        var zipName = $"Zip_{DateTime.Now:yyyy_MM_dd_HHmmss}.zip";
+        var (zipPath, zipStream) = CreateUniqueFile(basePath, zipName);
+        try
         {
-            if (string.IsNullOrWhiteSpace(fileName)) continue;
-            var filePath = Path.Combine(basePath, Path.GetFileName(fileName));
-            if (File.Exists(filePath))
+            using (zipStream)
+            using (var zip = new ZipArchive(zipStream, ZipArchiveMode.Create))
             {
-                zip.CreateEntryFromFile(filePath, Path.GetFileName(fileName));
+                foreach (var filePath in files)
+                {
+                    if (File.Exists(filePath))
+                    {
+                        zip.CreateEntryFromFile(filePath, Path.GetFileName(filePath));
+                    }
+                }
+
+                foreach (var dirPath in directories)
+                {
+                    if (Directory.Exists(dirPath))
+                    {
+                        AddDirectoryToZip(zip, dirPath, Path.GetFileName(dirPath), zipPath);
+                    }
+                }
             }
         }
-
-        // PĹ™idĂˇnĂ­ adresĂˇĹ™ĹŻ
-        foreach (var dirName in directoryNames)
+        catch
         {
-            if (string.IsNullOrWhiteSpace(dirName)) continue;
-            var dirPath = Path.Combine(basePath, Path.GetFileName(dirName));
-            if (Directory.Exists(dirPath))
-            {
-                AddDirectoryToZip(zip, dirPath, Path.GetFileName(dirName));
-            }
+            TryDeleteFile(zipPath);
+            throw;
         }
 
         return Task.FromResult(Path.GetFileName(zipPath));
     }
 
+    /// <summary>
+    /// Extracts a ZIP into a new folder named after it. Entries leading outside that folder, with a disallowed file type
+    /// or an invalid name, and entries whose file already exists are skipped. More than <see cref="MaxZipEntries"/>
+    /// entries or <see cref="MaxZipUncompressedBytes"/> bytes end with <see cref="InvalidDataException"/> and nothing is kept.
+    /// </summary>
     public Task<bool> ExtractZipAsync(string? relativePath, string zipFileName, string? root = null)
     {
         var rootContext = ResolveRootContext(root, requireWrite: true);
-        var safePath = NormalizeRelative(relativePath);
-        var basePath = GetAbsolutePath(safePath, rootContext);
-        var zipPath = Path.Combine(basePath, Path.GetFileName(zipFileName));
-        
-        if (!File.Exists(zipPath))
+        var basePath = GetAbsolutePath(NormalizeRelative(relativePath), rootContext);
+        var zipPath = ResolveChild(basePath, zipFileName, rootContext, existing: true);
+
+        if (!File.Exists(zipPath) || !string.Equals(Path.GetExtension(zipPath), ".zip", StringComparison.OrdinalIgnoreCase))
         {
             return Task.FromResult(false);
         }
 
-        var extractDir = Path.GetFileNameWithoutExtension(zipFileName);
+        using var archive = ZipFile.OpenRead(zipPath);
+        if (archive.Entries.Count > MaxZipEntries)
+        {
+            throw new InvalidDataException($"Archiv má víc než {MaxZipEntries} položek a nerozbalí se.");
+        }
+
+        if (archive.Entries.Sum(e => e.Length) > MaxZipUncompressedBytes)
+        {
+            throw new InvalidDataException($"Archiv by po rozbalení zabral víc než {MaxZipUncompressedBytes / (1024 * 1024)} MB a nerozbalí se.");
+        }
+
+        var extractDir = Path.GetFileNameWithoutExtension(zipPath);
+        if (!FileNameRules.IsValid(extractDir))
+        {
+            extractDir = "zip";
+        }
+
         var extractPath = GetUniqueDirectoryPath(basePath, extractDir);
         Directory.CreateDirectory(extractPath);
-
-        // Extract entry by entry: disallowed file types are skipped and every target must stay inside extractPath.
         var extractRoot = Path.GetFullPath(extractPath).TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar;
-        using (var archive = ZipFile.OpenRead(zipPath))
+
+        try
         {
+            long budget = MaxZipUncompressedBytes;
             foreach (var entry in archive.Entries)
             {
-                var target = Path.GetFullPath(Path.Combine(extractPath, entry.FullName));
+                var segments = entry.FullName.Replace('\\', '/').Split('/', StringSplitOptions.RemoveEmptyEntries);
+                if (segments.Length == 0 || !segments.All(FileNameRules.IsValid))
+                {
+                    continue;
+                }
+
+                var target = Path.GetFullPath(Path.Combine([extractPath, .. segments]));
                 if (!target.StartsWith(extractRoot, StringComparison.OrdinalIgnoreCase))
                 {
                     continue;
@@ -636,80 +825,110 @@ public class CustomFileManagerService
                     continue;
                 }
 
-                if (!FileTypePolicy.IsAllowed(entry.Name))
+                if (!FileTypePolicy.IsAllowed(entry.Name) || File.Exists(target) || Directory.Exists(target))
                 {
                     continue;
                 }
 
                 Directory.CreateDirectory(Path.GetDirectoryName(target)!);
-                entry.ExtractToFile(target, overwrite: false);
+                budget -= ExtractEntry(entry, target, budget);
             }
+        }
+        catch
+        {
+            try { Directory.Delete(extractPath, true); } catch { /* best effort */ }
+            throw;
         }
 
         return Task.FromResult(true);
     }
 
-    public Task<byte[]?> GetImageThumbnailAsync(string? relativePath, string fileName, int maxWidth = 300, int maxHeight = 300, string? root = null)
+    /// <summary>Copies one entry, counting the real bytes: the sizes in the ZIP header can lie.</summary>
+    private static long ExtractEntry(ZipArchiveEntry entry, string target, long budget)
     {
-        var rootContext = ResolveRootContext(root);
-        var safePath = NormalizeRelative(relativePath);
-        var basePath = GetAbsolutePath(safePath, rootContext);
-        var imagePath = Path.Combine(basePath, Path.GetFileName(fileName));
-
-        if (!File.Exists(imagePath))
+        long written = 0;
+        using var input = entry.Open();
+        using var output = new FileStream(target, FileMode.CreateNew, FileAccess.Write);
+        var buffer = new byte[81920];
+        int read;
+        while ((read = input.Read(buffer, 0, buffer.Length)) > 0)
         {
-            return Task.FromResult<byte[]?>(null);
-        }
-
-        try
-        {
-            var extension = Path.GetExtension(fileName);
-            if (string.Equals(extension, ".pdf", StringComparison.OrdinalIgnoreCase))
+            written += read;
+            if (written > budget)
             {
-                return Task.FromResult<byte[]?>(CreatePdfThumbnail(imagePath, maxWidth, maxHeight));
+                throw new InvalidDataException($"Archiv by po rozbalení zabral víc než {MaxZipUncompressedBytes / (1024 * 1024)} MB a nerozbalí se.");
             }
 
-            using var thumbnail = ImageTools.LoadFitted(File.ReadAllBytes(imagePath), maxWidth, maxHeight, enlarge: true);
-            return Task.FromResult<byte[]?>(ImageTools.ToJpeg(thumbnail, 80));
+            output.Write(buffer, 0, read);
         }
-        catch
+
+        return written;
+    }
+
+    public async Task<byte[]?> GetImageThumbnailAsync(string? relativePath, string fileName, int maxWidth = 300, int maxHeight = 300, string? root = null)
+    {
+        var imagePath = GetAbsolutePathForRead(relativePath, fileName, root);
+        var extension = Path.GetExtension(imagePath);
+        var isPdf = string.Equals(extension, ".pdf", StringComparison.OrdinalIgnoreCase);
+        if (!isPdf && !ThumbnailImageExtensions.Contains(extension))
         {
-            return Task.FromResult<byte[]?>(null);
+            return null;
+        }
+
+        var info = new FileInfo(imagePath);
+        if (!info.Exists || info.Length == 0 || info.Length > ThumbnailMaxSourceBytes)
+        {
+            return null;
+        }
+
+        maxWidth = Math.Clamp(maxWidth, 16, 1600);
+        maxHeight = Math.Clamp(maxHeight, 16, 1600);
+
+        await ThumbnailSlots.WaitAsync();
+        try
+        {
+            var data = await File.ReadAllBytesAsync(imagePath);
+            if (isPdf)
+            {
+                return CreatePdfThumbnail(data, maxWidth, maxHeight);
+            }
+
+            using var thumbnail = ImageTools.LoadFitted(data, maxWidth, maxHeight, enlarge: true);
+            return ImageTools.ToJpeg(thumbnail, 80);
+        }
+        catch (Exception ex)
+        {
+            _logger?.LogDebug(ex, "Thumbnail could not be made: {Path}", imagePath);
+            return null;
+        }
+        finally
+        {
+            ThumbnailSlots.Release();
         }
     }
 
-    private static byte[]? CreatePdfThumbnail(string pdfPath, int maxWidth, int maxHeight)
+    private static byte[]? CreatePdfThumbnail(byte[] pdfBytes, int maxWidth, int maxHeight)
     {
-        var pdfBytes = File.ReadAllBytes(pdfPath);
-        using var jpgStream = new MemoryStream();
-
-        Conversion.SaveJpeg(
-            jpgStream,
-            pdfBytes,
-            page: 0,
-            password: null,
-            options: new RenderOptions
-            {
-                Width = maxWidth,
-                Height = null,
-                WithAspectRatio = true
-            });
-
-        using var originalImage = ImageTools.Load(jpgStream.ToArray());
-        using var thumbnail = ImageTools.FitInside(originalImage, maxWidth, maxHeight);
+        // Rendered straight to a bitmap and fitted: no detour through an intermediate JPEG.
+        using var page = Conversion.ToImage(pdfBytes, page: 0, password: null, options: new RenderOptions
+        {
+            Width = maxWidth,
+            Height = null,
+            WithAspectRatio = true
+        });
+        using var thumbnail = ImageTools.FitInside(page, maxWidth, maxHeight);
         return ImageTools.ToJpeg(thumbnail, 80);
     }
 
     /// <summary>
-    /// PĹ™evod DOCX -> doÄŤasnĂ© PDF pomocĂ­ nainstalovanĂ©ho LibreOffice (soffice).
-    /// VracĂ­ relativnĂ­ cestu z koĹ™ene media/soubory (napĹ™. "_temp/xxx.pdf") nebo null pĹ™i chybÄ›.
+    /// Converts a DOCX into a temporary PDF with an installed LibreOffice (soffice). Returns the path relative to the
+    /// root (e.g. "_temp/xxx.pdf") or null on error. Not used by the component itself; kept for hosts.
     /// </summary>
     public async Task<string?> ConvertDocxToTempPdfAsync(string? relativePath, string fileName, string? root = null)
     {
-        var rootContext = ResolveRootContext(root);
-        var safePath = NormalizeRelative(relativePath);
-        var basePath = GetAbsolutePath(safePath, rootContext);
-        var sourcePath = Path.Combine(basePath, Path.GetFileName(fileName));
+        var rootContext = ResolveRootContext(root, requireWrite: true);
+        var basePath = GetAbsolutePath(NormalizeRelative(relativePath), rootContext);
+        var sourcePath = ResolveChild(basePath, fileName, rootContext, existing: true);
 
         if (!File.Exists(sourcePath))
         {
@@ -719,23 +938,19 @@ public class CustomFileManagerService
         var rootPath = rootContext.AbsolutePath;
         var tempDir = Path.Combine(rootPath, "_temp");
         Directory.CreateDirectory(tempDir);
+        var baseName = Path.GetFileNameWithoutExtension(sourcePath);
 
-        // VĂ˝stupnĂ­ nĂˇzev PDF
-        var baseName = Path.GetFileNameWithoutExtension(fileName);
-        var targetPdfPath = GetUniqueFilePath(tempDir, baseName + ".pdf");
-
-        // LibreOffice zapisuje PDF do cĂ­lovĂ©ho adresĂˇĹ™e se jmĂ©nem podle zdrojovĂ©ho souboru,
-        // proto si zapamatujeme oÄŤekĂˇvanĂ˝ prefix.
-        var expectedPdfName = Path.GetFileName(targetPdfPath);
-
-        // SpuĹˇtÄ›nĂ­ LibreOffice v headless reĹľimu
+        // ArgumentList quotes every argument: a file name with quotes can no longer add soffice options.
         var psi = new ProcessStartInfo
         {
             FileName = "soffice",
-            Arguments = $"--headless --convert-to pdf --outdir \"{tempDir}\" \"{sourcePath}\"",
             UseShellExecute = false,
             CreateNoWindow = true,
         };
+        foreach (var argument in new[] { "--headless", "--convert-to", "pdf", "--outdir", tempDir, sourcePath })
+        {
+            psi.ArgumentList.Add(argument);
+        }
 
         try
         {
@@ -746,19 +961,27 @@ public class CustomFileManagerService
             }
 
             using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(30));
-            await process.WaitForExitAsync(cts.Token);
+            try
+            {
+                await process.WaitForExitAsync(cts.Token);
+            }
+            catch (OperationCanceledException)
+            {
+                try { process.Kill(entireProcessTree: true); } catch { /* already gone */ }
+                return null;
+            }
 
             if (process.ExitCode != 0)
             {
                 return null;
             }
         }
-        catch
+        catch (Exception ex)
         {
+            _logger?.LogWarning(ex, "DOCX to PDF conversion failed: {Path}", sourcePath);
             return null;
         }
 
-        // NajĂ­t v temp sloĹľce vygenerovanĂ© PDF
         var pdfFile = Directory.GetFiles(tempDir, baseName + "*.pdf")
             .OrderByDescending(File.GetLastWriteTimeUtc)
             .FirstOrDefault();
@@ -768,9 +991,7 @@ public class CustomFileManagerService
             return null;
         }
 
-        // VrĂˇtĂ­me relativnĂ­ cestu z media/soubory
-        var rel = pdfFile.Substring(rootPath.Length).TrimStart(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
-        return rel.Replace("\\", "/");
+        return Path.GetRelativePath(rootPath, pdfFile).Replace("\\", "/");
     }
 
     public Task<UploadStoredFileInfo?> ExportPdfFirstPageToJpgAsync(string? relativePath, string fileName, string? root = null)
@@ -778,30 +999,35 @@ public class CustomFileManagerService
         var rootContext = ResolveRootContext(root, requireWrite: true);
         var safePath = NormalizeRelative(relativePath);
         var basePath = GetAbsolutePath(safePath, rootContext);
-        var sourcePath = Path.Combine(basePath, Path.GetFileName(fileName));
+        var sourcePath = ResolveChild(basePath, fileName, rootContext, existing: true);
 
-        if (!File.Exists(sourcePath) || !string.Equals(Path.GetExtension(fileName), ".pdf", StringComparison.OrdinalIgnoreCase))
+        if (!File.Exists(sourcePath) || !string.Equals(Path.GetExtension(sourcePath), ".pdf", StringComparison.OrdinalIgnoreCase))
         {
             return Task.FromResult<UploadStoredFileInfo?>(null);
         }
 
-        var safeBaseName = SlugifyFileName(Path.GetFileNameWithoutExtension(fileName));
+        if (new FileInfo(sourcePath).Length > WebImageMaxSourceBytes)
+        {
+            throw new InvalidDataException("Soubor je pro převod příliš velký (víc než 50 MB).");
+        }
+
+        var safeBaseName = SlugifyFileName(Path.GetFileNameWithoutExtension(sourcePath));
         if (string.IsNullOrWhiteSpace(safeBaseName))
         {
             safeBaseName = "pdf-export";
         }
 
-        var targetPath = GetUniqueFilePath(basePath, safeBaseName + ".jpg");
         var pdfBytes = File.ReadAllBytes(sourcePath);
 
-        // 8. 12. 2026: was 1600 px wide at full JPEG quality (a poster 0.5–0.9 MB); now the larger "export" variant of
+        // Was 1600 px wide at full JPEG quality (a poster 0.5–0.9 MB); now the larger "export" variant of
         // "Obrázek pro web": longer side 2000 px, quality 85.
-        File.WriteAllBytes(targetPath, PdfPageJpeg(pdfBytes, ExportLongEdge, ExportQuality).Bytes);
+        var jpeg = PdfPageJpeg(pdfBytes, ExportLongEdge, ExportQuality).Bytes;
+        var targetPath = WriteNewFile(basePath, safeBaseName + ".jpg", jpeg);
 
         var finalName = Path.GetFileName(targetPath);
         return Task.FromResult<UploadStoredFileInfo?>(new UploadStoredFileInfo(
             finalName,
-            BuildFileUrl(safePath, finalName, root),
+            BuildFileUrl(rootContext, safePath, finalName),
             CombineRelative(safePath, finalName)));
     }
 
@@ -823,8 +1049,8 @@ public class CustomFileManagerService
         var rootContext = ResolveRootContext(root, requireWrite: true);
         var safePath = NormalizeRelative(relativePath);
         var basePath = GetAbsolutePath(safePath, rootContext);
-        var sourcePath = Path.Combine(basePath, Path.GetFileName(fileName));
-        if (!CanMakeWebImage(fileName) || !File.Exists(sourcePath))
+        var sourcePath = ResolveChild(basePath, fileName, rootContext, existing: true);
+        if (!CanMakeWebImage(sourcePath) || !File.Exists(sourcePath))
         {
             return Task.FromResult<WebImageResult?>(null);
         }
@@ -836,26 +1062,44 @@ public class CustomFileManagerService
         }
 
         var data = File.ReadAllBytes(sourcePath);
-        var jpeg = WebImageJpeg(data, string.Equals(Path.GetExtension(fileName), ".pdf", StringComparison.OrdinalIgnoreCase));
+        var jpeg = WebImageJpeg(data, string.Equals(Path.GetExtension(sourcePath), ".pdf", StringComparison.OrdinalIgnoreCase));
 
-        var safeBaseName = SlugifyFileName(Path.GetFileNameWithoutExtension(fileName));
+        var safeBaseName = SlugifyFileName(Path.GetFileNameWithoutExtension(sourcePath));
         if (string.IsNullOrWhiteSpace(safeBaseName))
         {
             safeBaseName = "obrazek";
         }
 
-        var targetPath = GetUniqueFilePath(basePath, safeBaseName + "-web.jpg");
-        File.WriteAllBytes(targetPath, jpeg.Bytes);
+        var targetPath = WriteNewFile(basePath, safeBaseName + "-web.jpg", jpeg.Bytes);
 
         var finalName = Path.GetFileName(targetPath);
         return Task.FromResult<WebImageResult?>(new WebImageResult(
             finalName,
-            BuildFileUrl(safePath, finalName, root),
+            BuildFileUrl(rootContext, safePath, finalName),
             CombineRelative(safePath, finalName),
             sourceBytes,
             jpeg.Bytes.LongLength,
             jpeg.Width,
             jpeg.Height));
+    }
+
+    private string WriteNewFile(string folder, string fileName, byte[] content)
+    {
+        var (path, stream) = CreateUniqueFile(folder, fileName);
+        try
+        {
+            using (stream)
+            {
+                stream.Write(content);
+            }
+        }
+        catch
+        {
+            TryDeleteFile(path);
+            throw;
+        }
+
+        return path;
     }
 
     /// <summary>The JPEG of "Obrázek pro web" from an image or a PDF (first page).</summary>
@@ -888,6 +1132,7 @@ public class CustomFileManagerService
         return (ImageTools.ToJpeg(fitted, quality), fitted.Width, fitted.Height);
     }
 
+    /// <summary>Deletes a file inside the root (e.g. the result of <see cref="ConvertDocxToTempPdfAsync"/>). A path outside the root returns false.</summary>
     public Task<bool> DeleteTempRelativeFileAsync(string? relativePath, string? root = null)
     {
         if (string.IsNullOrWhiteSpace(relativePath))
@@ -895,24 +1140,23 @@ public class CustomFileManagerService
             return Task.FromResult(false);
         }
 
-        var rootPath = ResolveRootContext(root).AbsolutePath;
-        var safe = relativePath.Replace("\\", "/").TrimStart('/');
-        var absolute = Path.Combine(rootPath, safe.Replace("/", Path.DirectorySeparatorChar.ToString()));
-
-        if (File.Exists(absolute))
+        try
         {
-            try
-            {
-                File.Delete(absolute);
-                return Task.FromResult(true);
-            }
-            catch
+            var rootContext = ResolveRootContext(root, requireWrite: true);
+            var absolute = GetAbsolutePath(NormalizeRelative(relativePath), rootContext);
+            if (IsRootFolder(absolute, rootContext) || !File.Exists(absolute))
             {
                 return Task.FromResult(false);
             }
-        }
 
-        return Task.FromResult(false);
+            File.Delete(absolute);
+            return Task.FromResult(true);
+        }
+        catch (Exception ex)
+        {
+            _logger?.LogWarning(ex, "Temporary file could not be deleted: {Path}", relativePath);
+            return Task.FromResult(false);
+        }
     }
 
     public string GetFileExtension(string fileName)
@@ -920,79 +1164,93 @@ public class CustomFileManagerService
         return Path.GetExtension(fileName).TrimStart('.').ToLowerInvariant();
     }
 
+    /// <summary>Raster images the component can preview (no SVG, no TIFF).</summary>
     public bool IsImageFile(string fileName)
     {
         var ext = GetFileExtension(fileName);
-        return ext is "jpg" or "jpeg" or "png" or "gif" or "bmp" or "svg" or "webp";
+        return ext is "jpg" or "jpeg" or "png" or "gif" or "bmp" or "webp";
     }
 
-    private void CopyDirectory(string sourceDir, string targetDir)
+    private static void CopyDirectory(string sourceDir, string targetDir)
     {
-        Directory.CreateDirectory(targetDir);
-
-        foreach (var file in Directory.GetFiles(sourceDir))
+        // Iterative, so a deep tree cannot overflow the stack.
+        var pending = new Stack<(string Source, string Target)>();
+        pending.Push((sourceDir, targetDir));
+        while (pending.Count > 0)
         {
-            var fileName = Path.GetFileName(file);
-            File.Copy(file, Path.Combine(targetDir, fileName), true);
-        }
+            var (source, target) = pending.Pop();
+            Directory.CreateDirectory(target);
 
-        foreach (var subDir in Directory.GetDirectories(sourceDir))
-        {
-            var dirName = Path.GetFileName(subDir);
-            CopyDirectory(subDir, Path.Combine(targetDir, dirName));
+            foreach (var file in Directory.GetFiles(source))
+            {
+                File.Copy(file, Path.Combine(target, Path.GetFileName(file)), false);
+            }
+
+            foreach (var subDir in Directory.GetDirectories(source))
+            {
+                pending.Push((subDir, Path.Combine(target, Path.GetFileName(subDir))));
+            }
         }
     }
 
-    private string GetUniqueDirectoryPath(string folder, string dirName)
+    private static string GetUniqueDirectoryPath(string folder, string dirName)
     {
         var target = Path.Combine(folder, dirName);
-        if (!Directory.Exists(target))
+        if (!Directory.Exists(target) && !File.Exists(target))
         {
             return target;
         }
 
-        var i = 1;
-        while (true)
+        for (var i = 1; ; i++)
         {
             var candidate = Path.Combine(folder, $"{dirName}_({i})");
-            if (!Directory.Exists(candidate))
+            if (!Directory.Exists(candidate) && !File.Exists(candidate))
             {
                 return candidate;
             }
-            i++;
         }
     }
 
-    private void AddDirectoryToZip(ZipArchive zip, string dirPath, string entryName)
+    private static void AddDirectoryToZip(ZipArchive zip, string dirPath, string entryName, string zipPath)
     {
-        foreach (var file in Directory.GetFiles(dirPath))
+        var pending = new Stack<(string Path, string Entry)>();
+        pending.Push((dirPath, entryName));
+        while (pending.Count > 0)
         {
-            var relativePath = Path.Combine(entryName, Path.GetFileName(file));
-            zip.CreateEntryFromFile(file, relativePath);
-        }
+            var (path, entry) = pending.Pop();
+            foreach (var file in Directory.GetFiles(path))
+            {
+                if (string.Equals(Path.GetFullPath(file), zipPath, StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
 
-        foreach (var subDir in Directory.GetDirectories(dirPath))
-        {
-            var subDirName = Path.GetFileName(subDir);
-            AddDirectoryToZip(zip, subDir, Path.Combine(entryName, subDirName));
+                zip.CreateEntryFromFile(file, entry + "/" + Path.GetFileName(file));
+            }
+
+            foreach (var subDir in Directory.GetDirectories(path))
+            {
+                pending.Push((subDir, entry + "/" + Path.GetFileName(subDir)));
+            }
         }
     }
 
     public string GetAbsolutePathForRead(string? relativePath, string fileName, string? root = null)
     {
         var rootContext = ResolveRootContext(root);
-        var safePath = NormalizeRelative(relativePath);
-        var basePath = GetAbsolutePath(safePath, rootContext);
-        return Path.Combine(basePath, Path.GetFileName(fileName));
+        var basePath = GetAbsolutePath(NormalizeRelative(relativePath), rootContext);
+        return ResolveChild(basePath, fileName, rootContext, existing: true);
     }
 
     public string GetAbsolutePathForWrite(string? relativePath, string fileName, string? root = null)
     {
         var rootContext = ResolveRootContext(root, requireWrite: true);
-        var safePath = NormalizeRelative(relativePath);
-        var basePath = GetAbsolutePath(safePath, rootContext);
+        var basePath = GetAbsolutePath(NormalizeRelative(relativePath), rootContext);
+        var target = File.Exists(Path.Combine(basePath, Path.GetFileName(fileName ?? string.Empty)))
+            ? ResolveChild(basePath, fileName, rootContext, existing: true)
+            : ResolveChild(basePath, fileName, rootContext, existing: false);
         Directory.CreateDirectory(basePath);
-        return Path.Combine(basePath, Path.GetFileName(fileName));
+        return target;
     }
 
     private bool IsRootAllowed(string relativeRoot, bool allowReadOnly)
@@ -1029,6 +1287,9 @@ public class CustomFileManagerService
     private sealed record RootContext(string AbsolutePath, string UrlPath);
 }
 
+/// <summary>The target name is taken by another file or folder (API: 409 with the message).</summary>
+public sealed class FileManagerConflictException(string message) : IOException(message);
+
 public record FileManagerEntry(
     string Name,
     string RelativePath,
@@ -1050,9 +1311,3 @@ public record WebImageResult(
     long Bytes,
     int Width,
     int Height);
-
-
-
-
-
-

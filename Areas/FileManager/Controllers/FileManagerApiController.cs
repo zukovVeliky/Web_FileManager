@@ -1,25 +1,32 @@
-﻿using Microsoft.AspNetCore.Mvc;
-using System.Text;
-using WebFileManager.Services;
+﻿using System.Text;
 using Microsoft.AspNetCore.Authorization;
-using System.IO;
+using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.Mvc.Filters;
+using Microsoft.Net.Http.Headers;
+using WebFileManager.Services;
 
 namespace WebFileManager.Controllers;
 
+/// <summary>
+/// API of the file manager. Routes, parameters and response shapes are a frozen contract (docs/KONTRAKT.md,
+/// docs/api-contract.json, checked by tests/WebFileManager.Tests/ContractTests.cs).
+/// </summary>
 [ApiController]
 [Route("api/filemanager")]
 [Authorize(Policy = FileManagerSetup.PolicyName)]
 [SameOriginWrites]
+[ApiResponseHeaders]
 public class FileManagerApiController : ControllerBase
 {
-    private static readonly HashSet<string> DefaultImageExtensions = new(StringComparer.OrdinalIgnoreCase)
-    {
-        "jpg", "jpeg", "png", "gif", "bmp", "webp", "tif", "tiff"
-    };
+    /// <summary>Limit of a JSON request (all POST actions except upload and save-text).</summary>
+    public const long MaxJsonRequestBytes = 1L * 1024 * 1024;
+
+    /// <summary>Limit of a text saved by the built-in editor.</summary>
+    public const long MaxSaveTextRequestBytes = 10L * 1024 * 1024;
+
+    private const long DefaultMaxUploadBytes = 2L * 1024L * 1024L * 1024L;
 
     private readonly CustomFileManagerService _fileService;
-    private readonly IWebHostEnvironment _env;
     private readonly ILogger<FileManagerApiController> _logger;
     private readonly long _maxUploadBytes;
 
@@ -30,181 +37,126 @@ public class FileManagerApiController : ControllerBase
         IConfiguration configuration)
     {
         _fileService = fileService;
-        _env = env;
         _logger = logger;
-        _maxUploadBytes = configuration.GetValue<long?>("UploadLimits:MaxRequestBodyBytes") ?? (2L * 1024L * 1024L * 1024L);
+        _maxUploadBytes = configuration.GetValue<long?>("UploadLimits:MaxRequestBodyBytes") ?? DefaultMaxUploadBytes;
         if (_maxUploadBytes <= 0)
         {
-            _maxUploadBytes = 2L * 1024L * 1024L * 1024L;
+            _maxUploadBytes = DefaultMaxUploadBytes;
         }
     }
 
+    private string UserName => User?.Identity?.Name ?? "anonymous";
+
     [HttpGet("list")]
-    public async Task<IActionResult> List([FromQuery] string? path, [FromQuery] string? root)
+    public Task<IActionResult> List([FromQuery] string? path, [FromQuery] string? root)
     {
         var decodedPath = DecodeUrlParam(path);
         var decodedRoot = DecodeUrlParam(root);
-        try
-        {
-            var entries = await _fileService.ListAsync(decodedPath, decodedRoot);
-            return Ok(entries);
-        }
-        catch (UnauthorizedAccessException ex)
-        {
-            _logger.LogWarning(ex, "List denied. User={User}, Root={Root}, Path={Path}", User?.Identity?.Name ?? "anonymous", decodedRoot, decodedPath);
-            return StatusCode(StatusCodes.Status403Forbidden, new { message = ex.Message });
-        }
-        catch (Exception ex)
-        {
-            _logger.LogError(ex, "List failed. User={User}, Root={Root}, Path={Path}", User?.Identity?.Name ?? "anonymous", decodedRoot, decodedPath);
-            return StatusCode(StatusCodes.Status500InternalServerError, new { message = "Načtení souborů selhalo." });
-        }
+        return Run("List", "Načtení souborů selhalo.", new { Root = decodedRoot, Path = decodedPath }, async () =>
+            Ok(await _fileService.ListAsync(decodedPath, decodedRoot)));
     }
+
+    /// <summary>Rules and limits for clients and agents: what may be uploaded, how large, where (added in 2.1.0).</summary>
+    [HttpGet("info")]
+    public IActionResult Info() => Ok(new
+    {
+        version = FileManagerSetup.Version,
+        maxUploadBytes = _maxUploadBytes,
+        maxSaveTextBytes = MaxSaveTextRequestBytes,
+        maxZipEntries = CustomFileManagerService.MaxZipEntries,
+        maxZipUncompressedBytes = CustomFileManagerService.MaxZipUncompressedBytes,
+        allowedExtensions = FileTypePolicy.AllowedExtensionList,
+        imageExtensions = FileTypePolicy.ImageExtensions.Order().ToArray(),
+        editableTextExtensions = FileTypePolicy.EditableTextExtensionList,
+        defaultRoot = FileManagerRoots.DefaultRoot
+    });
 
     [HttpPost("create-folder")]
-    public async Task<IActionResult> CreateFolder([FromBody] CreateFolderRequest request)
-    {
-        try
+    [RequestSizeLimit(MaxJsonRequestBytes)]
+    public Task<IActionResult> CreateFolder([FromBody] CreateFolderRequest request)
+        => Run("CreateFolder", "Vytvoření složky selhalo.", request, async () =>
         {
             await _fileService.CreateFolderAsync(request.Path, request.FolderName, request.Root);
+            Audit("CreateFolder", request.Root, request.Path, request.FolderName);
             return Ok();
-        }
-        catch (UnauthorizedAccessException ex)
-        {
-            _logger.LogWarning(ex, "CreateFolder denied. User={User}, Root={Root}, Path={Path}, Folder={Folder}", User?.Identity?.Name ?? "anonymous", request.Root, request.Path, request.FolderName);
-            return StatusCode(StatusCodes.Status403Forbidden, new { message = ex.Message });
-        }
-        catch (Exception ex)
-        {
-            _logger.LogError(ex, "CreateFolder failed. User={User}, Root={Root}, Path={Path}, Folder={Folder}", User?.Identity?.Name ?? "anonymous", request.Root, request.Path, request.FolderName);
-            return StatusCode(StatusCodes.Status500InternalServerError, new { message = "Vytvoření složky selhalo." });
-        }
-    }
+        });
 
     [HttpPost("rename")]
-    public async Task<IActionResult> Rename([FromBody] RenameRequest request)
-    {
-        try
+    [RequestSizeLimit(MaxJsonRequestBytes)]
+    public Task<IActionResult> Rename([FromBody] RenameRequest request)
+        => Run("Rename", "Přejmenování selhalo.", request, async () =>
         {
             var result = await _fileService.RenameAsync(request.Path, request.NewName, request.IsDirectory, request.Root);
+            if (result)
+            {
+                Audit("Rename", request.Root, request.Path, request.NewName);
+            }
+
             return result ? Ok() : BadRequest();
-        }
-        catch (UnauthorizedAccessException ex)
-        {
-            _logger.LogWarning(ex, "Rename denied. User={User}, Root={Root}, Path={Path}, NewName={NewName}", User?.Identity?.Name ?? "anonymous", request.Root, request.Path, request.NewName);
-            return StatusCode(StatusCodes.Status403Forbidden, new { message = ex.Message });
-        }
-        catch (Exception ex)
-        {
-            _logger.LogError(ex, "Rename failed. User={User}, Root={Root}, Path={Path}, NewName={NewName}", User?.Identity?.Name ?? "anonymous", request.Root, request.Path, request.NewName);
-            return StatusCode(StatusCodes.Status500InternalServerError, new { message = "Přejmenování selhalo." });
-        }
-    }
+        });
 
     [HttpPost("delete")]
-    public async Task<IActionResult> Delete([FromBody] DeleteRequest request)
-    {
-        try
+    [RequestSizeLimit(MaxJsonRequestBytes)]
+    public Task<IActionResult> Delete([FromBody] DeleteRequest request)
+        => Run("Delete", "Mazání selhalo.", request, async () =>
         {
             var result = await _fileService.DeleteAsync(request.Path, request.IsDirectory, request.Root);
+            if (result)
+            {
+                Audit("Delete", request.Root, request.Path, request.IsDirectory ? "dir" : "file");
+            }
+
             return result ? Ok() : BadRequest();
-        }
-        catch (UnauthorizedAccessException ex)
-        {
-            _logger.LogWarning(ex, "Delete denied. User={User}, Root={Root}, Path={Path}, IsDir={IsDirectory}", User?.Identity?.Name ?? "anonymous", request.Root, request.Path, request.IsDirectory);
-            return StatusCode(StatusCodes.Status403Forbidden, new { message = ex.Message });
-        }
-        catch (Exception ex)
-        {
-            _logger.LogError(ex, "Delete failed. User={User}, Root={Root}, Path={Path}, IsDir={IsDirectory}", User?.Identity?.Name ?? "anonymous", request.Root, request.Path, request.IsDirectory);
-            return StatusCode(StatusCodes.Status500InternalServerError, new { message = "Mazání selhalo." });
-        }
-    }
+        });
 
     [HttpPost("delete-multiple")]
-    public async Task<IActionResult> DeleteMultiple([FromBody] DeleteMultipleRequest request)
-    {
-        try
+    [RequestSizeLimit(MaxJsonRequestBytes)]
+    public Task<IActionResult> DeleteMultiple([FromBody] DeleteMultipleRequest request)
+        => Run("DeleteMultiple", "Hromadné mazání selhalo.", request, async () =>
         {
-            await _fileService.DeleteMultipleAsync(request.Path, request.FileNames, request.DirectoryNames, request.Root);
+            await _fileService.DeleteMultipleAsync(request.Path, request.FileNames ?? [], request.DirectoryNames ?? [], request.Root);
+            Audit("DeleteMultiple", request.Root, request.Path, Names(request.FileNames, request.DirectoryNames));
             return Ok();
-        }
-        catch (UnauthorizedAccessException ex)
-        {
-            _logger.LogWarning(ex, "DeleteMultiple denied. User={User}, Root={Root}, Path={Path}, Files={FileCount}, Dirs={DirCount}", User?.Identity?.Name ?? "anonymous", request.Root, request.Path, request.FileNames?.Count ?? 0, request.DirectoryNames?.Count ?? 0);
-            return StatusCode(StatusCodes.Status403Forbidden, new { message = ex.Message });
-        }
-        catch (Exception ex)
-        {
-            _logger.LogError(ex, "DeleteMultiple failed. User={User}, Root={Root}, Path={Path}", User?.Identity?.Name ?? "anonymous", request.Root, request.Path);
-            return StatusCode(StatusCodes.Status500InternalServerError, new { message = "Hromadné mazání selhalo." });
-        }
-    }
+        });
 
     [HttpPost("copy")]
-    public async Task<IActionResult> Copy([FromBody] CopyRequest request)
-    {
-        try
+    [RequestSizeLimit(MaxJsonRequestBytes)]
+    public Task<IActionResult> Copy([FromBody] CopyRequest request)
+        => Run("Copy", "Kopírování selhalo.", request, async () =>
         {
-            await _fileService.CopyAsync(request.SourcePath, request.TargetPath, request.FileNames, request.DirectoryNames, request.Move, request.Root);
+            await _fileService.CopyAsync(request.SourcePath, request.TargetPath, request.FileNames ?? [], request.DirectoryNames ?? [], request.Move, request.Root);
+            Audit(request.Move ? "Move" : "Copy", request.Root, request.SourcePath, $"-> {request.TargetPath}: {Names(request.FileNames, request.DirectoryNames)}");
             return Ok();
-        }
-        catch (UnauthorizedAccessException ex)
-        {
-            _logger.LogWarning(ex, "Copy denied. User={User}, Root={Root}, Src={Source}, Target={Target}, Move={Move}", User?.Identity?.Name ?? "anonymous", request.Root, request.SourcePath, request.TargetPath, request.Move);
-            return StatusCode(StatusCodes.Status403Forbidden, new { message = ex.Message });
-        }
-        catch (Exception ex)
-        {
-            _logger.LogError(ex, "Copy failed. User={User}, Root={Root}, Src={Source}, Target={Target}, Move={Move}", User?.Identity?.Name ?? "anonymous", request.Root, request.SourcePath, request.TargetPath, request.Move);
-            return StatusCode(StatusCodes.Status500InternalServerError, new { message = "Kopírování selhalo." });
-        }
-    }
+        });
 
     [HttpPost("zip")]
-    public async Task<IActionResult> CreateZip([FromBody] ZipRequest request)
-    {
-        try
+    [RequestSizeLimit(MaxJsonRequestBytes)]
+    public Task<IActionResult> CreateZip([FromBody] ZipRequest request)
+        => Run("CreateZip", "Vytvoření ZIP selhalo.", request, async () =>
         {
-            var zipName = await _fileService.CreateZipAsync(request.Path, request.FileNames, request.DirectoryNames, request.Root);
+            var zipName = await _fileService.CreateZipAsync(request.Path, request.FileNames ?? [], request.DirectoryNames ?? [], request.Root);
+            Audit("CreateZip", request.Root, request.Path, zipName);
             return Ok(new { ZipName = zipName });
-        }
-        catch (UnauthorizedAccessException ex)
-        {
-            _logger.LogWarning(ex, "CreateZip denied. User={User}, Root={Root}, Path={Path}", User?.Identity?.Name ?? "anonymous", request.Root, request.Path);
-            return StatusCode(StatusCodes.Status403Forbidden, new { message = ex.Message });
-        }
-        catch (Exception ex)
-        {
-            _logger.LogError(ex, "CreateZip failed. User={User}, Root={Root}, Path={Path}", User?.Identity?.Name ?? "anonymous", request.Root, request.Path);
-            return StatusCode(StatusCodes.Status500InternalServerError, new { message = "Vytvoření ZIP selhalo." });
-        }
-    }
+        });
 
     [HttpPost("unzip")]
-    public async Task<IActionResult> ExtractZip([FromBody] UnzipRequest request)
-    {
-        try
+    [RequestSizeLimit(MaxJsonRequestBytes)]
+    public Task<IActionResult> ExtractZip([FromBody] UnzipRequest request)
+        => Run("ExtractZip", "Rozbalení ZIP selhalo.", request, async () =>
         {
             var result = await _fileService.ExtractZipAsync(request.Path, request.ZipFileName, request.Root);
-            return result ? Ok() : BadRequest();
-        }
-        catch (UnauthorizedAccessException ex)
-        {
-            _logger.LogWarning(ex, "ExtractZip denied. User={User}, Root={Root}, Path={Path}, Zip={Zip}", User?.Identity?.Name ?? "anonymous", request.Root, request.Path, request.ZipFileName);
-            return StatusCode(StatusCodes.Status403Forbidden, new { message = ex.Message });
-        }
-        catch (Exception ex)
-        {
-            _logger.LogError(ex, "ExtractZip failed. User={User}, Root={Root}, Path={Path}, Zip={Zip}", User?.Identity?.Name ?? "anonymous", request.Root, request.Path, request.ZipFileName);
-            return StatusCode(StatusCodes.Status500InternalServerError, new { message = "Rozbalení ZIP selhalo." });
-        }
-    }
+            if (result)
+            {
+                Audit("ExtractZip", request.Root, request.Path, request.ZipFileName);
+            }
+
+            return result ? Ok() : BadRequest(new { message = "Archiv ZIP nebyl nalezen." });
+        });
 
     [HttpPost("export-pdf-jpg")]
-    public async Task<IActionResult> ExportPdfJpg([FromBody] ExportPdfJpgRequest request)
-    {
-        try
+    [RequestSizeLimit(MaxJsonRequestBytes)]
+    public Task<IActionResult> ExportPdfJpg([FromBody] ExportPdfJpgRequest request)
+        => Run("ExportPdfJpg", "Export PDF do JPG selhal.", request, async () =>
         {
             var exported = await _fileService.ExportPdfFirstPageToJpgAsync(request.Path, request.FileName, request.Root);
             if (exported is null)
@@ -212,29 +164,19 @@ public class FileManagerApiController : ControllerBase
                 return BadRequest(new { message = "PDF soubor nebyl nalezen nebo nejde exportovat." });
             }
 
+            Audit("ExportPdfJpg", request.Root, request.Path, exported.FileName);
             return Ok(new
             {
                 fileName = exported.FileName,
                 url = exported.Url,
                 relativePath = exported.RelativePath
             });
-        }
-        catch (UnauthorizedAccessException ex)
-        {
-            _logger.LogWarning(ex, "ExportPdfJpg denied. User={User}, Root={Root}, Path={Path}, File={File}", User?.Identity?.Name ?? "anonymous", request.Root, request.Path, request.FileName);
-            return StatusCode(StatusCodes.Status403Forbidden, new { message = ex.Message });
-        }
-        catch (Exception ex)
-        {
-            _logger.LogError(ex, "ExportPdfJpg failed. User={User}, Root={Root}, Path={Path}, File={File}", User?.Identity?.Name ?? "anonymous", request.Root, request.Path, request.FileName);
-            return StatusCode(StatusCodes.Status500InternalServerError, new { message = "Export PDF do JPG selhal." });
-        }
-    }
+        });
 
     [HttpPost("web-image")]
-    public async Task<IActionResult> WebImage([FromBody] ExportPdfJpgRequest request)
-    {
-        try
+    [RequestSizeLimit(MaxJsonRequestBytes)]
+    public Task<IActionResult> WebImage([FromBody] ExportPdfJpgRequest request)
+        => Run("WebImage", "Obrázek pro web se nepodařilo vytvořit. Soubor je možná poškozený.", request, async () =>
         {
             var created = await _fileService.CreateWebImageAsync(request.Path, request.FileName, request.Root);
             if (created is null)
@@ -242,6 +184,7 @@ public class FileManagerApiController : ControllerBase
                 return BadRequest(new { message = "Soubor nebyl nalezen nebo z něj nejde udělat obrázek pro web (JPG, PNG, WebP, PDF)." });
             }
 
+            Audit("WebImage", request.Root, request.Path, created.FileName);
             return Ok(new
             {
                 fileName = created.FileName,
@@ -252,23 +195,13 @@ public class FileManagerApiController : ControllerBase
                 width = created.Width,
                 height = created.Height
             });
-        }
-        catch (UnauthorizedAccessException ex)
-        {
-            _logger.LogWarning(ex, "WebImage denied. User={User}, Root={Root}, Path={Path}, File={File}", User?.Identity?.Name ?? "anonymous", request.Root, request.Path, request.FileName);
-            return StatusCode(StatusCodes.Status403Forbidden, new { message = ex.Message });
-        }
-        catch (InvalidDataException ex)
-        {
-            return BadRequest(new { message = ex.Message });
-        }
-        catch (Exception ex)
-        {
-            _logger.LogError(ex, "WebImage failed. User={User}, Root={Root}, Path={Path}, File={File}", User?.Identity?.Name ?? "anonymous", request.Root, request.Path, request.FileName);
-            return StatusCode(StatusCodes.Status500InternalServerError, new { message = "Obrázek pro web se nepodařilo vytvořit. Soubor je možná poškozený." });
-        }
-    }
+        });
 
+    /// <summary>
+    /// A JPEG thumbnail (image or the first page of a PDF). When it cannot be made, a raster image is returned as it is
+    /// (as before); any other file gets 404, so the endpoint no longer serves SVG, HTML or arbitrary files.
+    /// Responses carry an ETag and may be cached by the browser.
+    /// </summary>
     [HttpGet("thumbnail")]
     public async Task<IActionResult> GetThumbnail([FromQuery] string? path, [FromQuery] string fileName, [FromQuery] string? root)
     {
@@ -276,32 +209,53 @@ public class FileManagerApiController : ControllerBase
         var decodedFileName = DecodeUrlParam(fileName) ?? fileName;
         var decodedRoot = DecodeUrlParam(root);
 
+        FileInfo source;
         try
         {
-            var thumbnail = await _fileService.GetImageThumbnailAsync(
-                decodedPath,
-                decodedFileName,
-                root: decodedRoot);
+            source = new FileInfo(_fileService.GetAbsolutePathForRead(decodedPath, decodedFileName, decodedRoot));
+        }
+        catch (UnauthorizedAccessException ex)
+        {
+            _logger.LogWarning(ex, "Thumbnail denied. User={User}, Root={Root}, Path={Path}, File={File}", UserName, decodedRoot, decodedPath, decodedFileName);
+            return StatusCode(StatusCodes.Status403Forbidden, new { message = ClientMessage(ex) });
+        }
 
+        if (!source.Exists)
+        {
+            return NotFound();
+        }
+
+        // The thumbnail only changes with the file: size and time of the last change identify it.
+        var etag = new EntityTagHeaderValue($"\"{source.Length:x}-{source.LastWriteTimeUtc.Ticks:x}\"");
+        Response.Headers.CacheControl = "private, max-age=300, must-revalidate";
+        Response.Headers.ETag = etag.ToString();
+        if (Request.GetTypedHeaders().IfNoneMatch.Any(x => x.Compare(etag, useStrongComparison: false)))
+        {
+            return StatusCode(StatusCodes.Status304NotModified);
+        }
+
+        try
+        {
+            var thumbnail = await _fileService.GetImageThumbnailAsync(decodedPath, decodedFileName, root: decodedRoot);
             if (thumbnail != null)
             {
                 return File(thumbnail, "image/jpeg");
             }
         }
-        catch
+        catch (Exception ex)
         {
-            // Na některých hostinzích může selhat generování miniatury (práva/cesta/cache).
-            // Fallback níže vrátí originální soubor, aby UI nepadalo na HTTP 500.
-            _logger.LogWarning("Thumbnail generation failed, serving original. User={User}, Root={Root}, Path={Path}, File={File}", User?.Identity?.Name ?? "anonymous", decodedRoot, decodedPath, decodedFileName);
+            // Some hostings fail to make thumbnails (rights, paths); the fallback below keeps the UI working.
+            _logger.LogWarning(ex, "Thumbnail generation failed. User={User}, Root={Root}, Path={Path}, File={File}", UserName, decodedRoot, decodedPath, decodedFileName);
         }
 
-        var originalAbsolutePath = _fileService.GetAbsolutePathForRead(decodedPath, decodedFileName, decodedRoot);
-        if (!System.IO.File.Exists(originalAbsolutePath))
+        var contentType = GetRasterImageContentType(source.Name);
+        if (contentType is null)
         {
+            Response.Headers.Remove(HeaderNames.ETag);
             return NotFound();
         }
 
-        return PhysicalFile(originalAbsolutePath, GetImageContentType(decodedFileName));
+        return PhysicalFile(source.FullName, contentType);
     }
 
     [HttpPost("upload")]
@@ -323,28 +277,21 @@ public class FileManagerApiController : ControllerBase
         }
         catch (Exception ex)
         {
-            _logger.LogWarning(ex, "Upload request read failed. User={User}", User?.Identity?.Name ?? "anonymous");
-            return BadRequest(new { message = "Upload request nelze načíst." });
+            _logger.LogWarning(ex, "Upload request read failed. User={User}", UserName);
+            return BadRequest(new { message = "Požadavek s nahrávanými soubory nejde načíst (možná je příliš velký)." });
         }
 
         if (uploadedFiles == null || uploadedFiles.Count == 0)
         {
-            return BadRequest(new { message = "Nebyly predany soubory k uploadu." });
+            return BadRequest(new { message = "Nebyly předány soubory k nahrání." });
         }
 
         var decodedPath = DecodeUrlParam(path) ?? string.Empty;
         var decodedRoot = DecodeUrlParam(root);
-        var decodedOnlyImages = DecodeUrlParam(onlyImagesRaw);
-        var decodedAllowExt = DecodeUrlParam(allowExtRaw);
-        var onlyImages = IsTruthy(decodedOnlyImages);
-        var allowedExtensions = ParseAllowedExtensions(decodedAllowExt);
+        var onlyImages = IsTruthy(DecodeUrlParam(onlyImagesRaw));
+        var allowedExtensions = ParseAllowedExtensions(DecodeUrlParam(allowExtRaw));
 
-        if (onlyImages && (allowedExtensions is null || allowedExtensions.Count == 0))
-        {
-            allowedExtensions = new HashSet<string>(DefaultImageExtensions, StringComparer.OrdinalIgnoreCase);
-        }
-
-        try
+        return await Run("Upload", "Nahrání selhalo.", new { Root = decodedRoot, Path = decodedPath }, async () =>
         {
             var uploaded = new List<object>();
             foreach (var file in uploadedFiles)
@@ -355,27 +302,28 @@ public class FileManagerApiController : ControllerBase
                 }
 
                 var extension = Path.GetExtension(file.FileName).TrimStart('.').ToLowerInvariant();
-                if (allowedExtensions is not null && allowedExtensions.Count > 0 && !allowedExtensions.Contains(extension))
+                if (allowedExtensions is not null && !allowedExtensions.Contains(extension))
                 {
-                    _logger.LogWarning("Upload rejected by extension list. User={User}, File={File}, Ext={Ext}, Root={Root}, Path={Path}", User?.Identity?.Name ?? "anonymous", file.FileName, extension, decodedRoot, decodedPath);
-                    return BadRequest(new { message = $"Soubor '{file.FileName}' nema povolenou priponu." });
+                    _logger.LogWarning("Upload rejected by extension list. User={User}, File={File}, Ext={Ext}, Root={Root}, Path={Path}", UserName, file.FileName, extension, decodedRoot, decodedPath);
+                    return BadRequest(new { message = $"Soubor '{file.FileName}' nemá povolenou příponu." });
                 }
 
-                if (onlyImages && !DefaultImageExtensions.Contains(extension))
+                if (onlyImages && !FileTypePolicy.ImageExtensions.Contains(extension))
                 {
-                    _logger.LogWarning("Upload rejected (not image). User={User}, File={File}, Ext={Ext}, Root={Root}, Path={Path}", User?.Identity?.Name ?? "anonymous", file.FileName, extension, decodedRoot, decodedPath);
-                    return BadRequest(new { message = $"Soubor '{file.FileName}' neni podporovany obrazek." });
+                    _logger.LogWarning("Upload rejected (not image). User={User}, File={File}, Ext={Ext}, Root={Root}, Path={Path}", UserName, file.FileName, extension, decodedRoot, decodedPath);
+                    return BadRequest(new { message = $"Soubor '{file.FileName}' není podporovaný obrázek." });
                 }
 
                 if (file.Length > _maxUploadBytes)
                 {
-                    return BadRequest(new { message = $"Soubor '{file.FileName}' prekrocil maximalni velikost uploadu." });
+                    return BadRequest(new { message = $"Soubor '{file.FileName}' překročil maximální velikost pro nahrání." });
                 }
 
                 await using var stream = file.OpenReadStream();
                 var stored = await _fileService.UploadWithResultAsync(decodedPath, stream, file.FileName, decodedRoot);
                 if (stored is not null)
                 {
+                    Audit("Upload", decodedRoot, decodedPath, $"{stored.FileName} ({file.Length} B)");
                     uploaded.Add(new
                     {
                         fileName = stored.FileName,
@@ -387,64 +335,80 @@ public class FileManagerApiController : ControllerBase
 
             if (uploaded.Count == 0)
             {
-                return BadRequest(new { message = "Nepodarilo se ulozit zadny soubor. Zkontrolujte velikost souboru a zkuste to znovu." });
+                return BadRequest(new { message = "Nepodařilo se uložit žádný soubor. Zkontrolujte velikost souboru a zkuste to znovu." });
             }
 
             return Ok(new { uploaded });
-        }
-        catch (UnauthorizedAccessException ex)
-        {
-            _logger.LogWarning(ex, "Upload denied. User={User}, Root={Root}, Path={Path}", User?.Identity?.Name ?? "anonymous", decodedRoot, decodedPath);
-            return StatusCode(StatusCodes.Status403Forbidden, new { message = ex.Message });
-        }
-        catch (Exception ex)
-        {
-            _logger.LogError(ex, "Upload failed. User={User}, Root={Root}, Path={Path}", User?.Identity?.Name ?? "anonymous", decodedRoot, decodedPath);
-            return StatusCode(StatusCodes.Status500InternalServerError, new { message = "Upload selhal." });
-        }
-
+        });
     }
 
     [HttpPost("save-text")]
-    public async Task<IActionResult> SaveText([FromBody] SaveTextRequest request)
+    [RequestSizeLimit(MaxSaveTextRequestBytes)]
+    public Task<IActionResult> SaveText([FromBody] SaveTextRequest request)
     {
         if (string.IsNullOrWhiteSpace(request.FileName))
         {
-            return BadRequest(new { message = "Název souboru není zadán." });
+            return Task.FromResult<IActionResult>(BadRequest(new { message = "Název souboru není zadán." }));
         }
 
         if (!FileTypePolicy.IsEditableText(request.FileName))
         {
-            return BadRequest(new { message = "Textovým editorem lze ukládat jen txt, md, csv, tsv, log a json." });
+            return Task.FromResult<IActionResult>(BadRequest(new { message = "Textovým editorem lze ukládat jen txt, md, csv, tsv, log a json." }));
         }
 
-        try
+        return Run("SaveText", "Chyba při ukládání souboru.", request with { Content = null }, async () =>
         {
             var absolutePath = _fileService.GetAbsolutePathForWrite(request.Path, request.FileName, request.Root);
-            var directory = Path.GetDirectoryName(absolutePath);
-            if (!string.IsNullOrWhiteSpace(directory))
-            {
-                Directory.CreateDirectory(directory);
-            }
-
-            await System.IO.File.WriteAllTextAsync(absolutePath, request.Content ?? string.Empty, System.Text.Encoding.UTF8);
+            await System.IO.File.WriteAllTextAsync(absolutePath, request.Content ?? string.Empty, new UTF8Encoding(false));
+            Audit("SaveText", request.Root, request.Path, request.FileName);
             return Ok(new { success = true });
-        }
-        catch (UnauthorizedAccessException)
+        });
+    }
+
+    /// <summary>
+    /// Runs an action with the common error handling: own refusals 403 with their message, a name conflict 409,
+    /// invalid data 400, anything else 500 with a general message. Details go to the log only.
+    /// </summary>
+    private async Task<IActionResult> Run(string action, string failureMessage, object? logState, Func<Task<IActionResult>> body)
+    {
+        try
         {
-            _logger.LogWarning("SaveText denied. User={User}, Root={Root}, Path={Path}, File={File}", User?.Identity?.Name ?? "anonymous", request.Root, request.Path, request.FileName);
-            return StatusCode(StatusCodes.Status403Forbidden, new { message = "Nemáte oprávnění k zápisu do tohoto souboru." });
+            return await body();
         }
-        catch (DirectoryNotFoundException)
+        catch (UnauthorizedAccessException ex)
         {
-            _logger.LogWarning("SaveText directory not found. User={User}, Root={Root}, Path={Path}, File={File}", User?.Identity?.Name ?? "anonymous", request.Root, request.Path, request.FileName);
-            return BadRequest(new { message = "Adresář nebyl nalezen." });
+            _logger.LogWarning(ex, "{Action} denied. User={User}, Request={@Request}", action, UserName, logState);
+            return StatusCode(StatusCodes.Status403Forbidden, new { message = ClientMessage(ex) });
+        }
+        catch (FileManagerConflictException ex)
+        {
+            _logger.LogInformation("{Action} conflict. User={User}, Request={@Request}", action, UserName, logState);
+            return Conflict(new { message = ex.Message });
+        }
+        catch (InvalidDataException ex)
+        {
+            _logger.LogWarning(ex, "{Action} refused invalid data. User={User}, Request={@Request}", action, UserName, logState);
+            return BadRequest(new { message = ex.Message });
         }
         catch (Exception ex)
         {
-            _logger.LogError(ex, "SaveText failed. User={User}, Root={Root}, Path={Path}, File={File}", User?.Identity?.Name ?? "anonymous", request.Root, request.Path, request.FileName);
-            return StatusCode(StatusCodes.Status500InternalServerError, new { message = "Chyba při ukládání souboru." });
+            _logger.LogError(ex, "{Action} failed. User={User}, Request={@Request}", action, UserName, logState);
+            return StatusCode(StatusCodes.Status500InternalServerError, new { message = failureMessage });
         }
+    }
+
+    /// <summary>Only the component's own refusals are shown; a refusal by the operating system contains server paths.</summary>
+    private static string ClientMessage(UnauthorizedAccessException ex)
+        => ex is FileManagerAccessDeniedException ? ex.Message : "Přístup k souboru nebo složce byl odepřen.";
+
+    /// <summary>Audit trail of every change: who did what where (log category WebFileManager.Controllers.FileManagerApiController).</summary>
+    private void Audit(string action, string? root, string? path, string? detail)
+        => _logger.LogInformation("Audit {Action}: User={User}, Root={Root}, Path={Path}, Detail={Detail}", action, UserName, root, path, detail);
+
+    private static string Names(List<string>? files, List<string>? directories)
+    {
+        var all = (files ?? []).Concat((directories ?? []).Select(d => d + "/")).ToList();
+        return all.Count <= 10 ? string.Join(", ", all) : string.Join(", ", all.Take(10)) + $" … (+{all.Count - 10})";
     }
 
     private static string? DecodeUrlParam(string? value)
@@ -483,7 +447,7 @@ public class FileManagerApiController : ControllerBase
 
         foreach (var c in value)
         {
-            if (!(char.IsLetterOrDigit(c) || c == '+' || c == '/' || c == '='))
+            if (!(char.IsAsciiLetterOrDigit(c) || c == '+' || c == '/' || c == '='))
             {
                 return false;
             }
@@ -505,12 +469,16 @@ public class FileManagerApiController : ControllerBase
         return TryDecodeBase64(normalized);
     }
 
+    /// <summary>
+    /// Strict UTF-8: random bytes are not text. A plain folder name such as "fotky123" looks like Base64 and used to be
+    /// "decoded" into garbage; now it stays as it is unless it decodes to valid UTF-8 without control characters.
+    /// </summary>
     private static string? TryDecodeBase64(string payload)
     {
         try
         {
             var bytes = Convert.FromBase64String(payload);
-            var decoded = Encoding.UTF8.GetString(bytes);
+            var decoded = new UTF8Encoding(false, throwOnInvalidBytes: true).GetString(bytes);
             return IsSafeDecodedValue(decoded) ? decoded : null;
         }
         catch
@@ -567,23 +535,17 @@ public class FileManagerApiController : ControllerBase
         return items.Count == 0 ? null : items;
     }
 
-    private static string GetImageContentType(string fileName)
-    {
-        var extension = Path.GetExtension(fileName)?.ToLowerInvariant();
-        return extension switch
+    /// <summary>Only raster images are ever served as they are; SVG (it can carry script) and the rest are not.</summary>
+    private static string? GetRasterImageContentType(string fileName)
+        => Path.GetExtension(fileName).ToLowerInvariant() switch
         {
-            ".jpg" => "image/jpeg",
-            ".jpeg" => "image/jpeg",
+            ".jpg" or ".jpeg" => "image/jpeg",
             ".png" => "image/png",
             ".gif" => "image/gif",
             ".bmp" => "image/bmp",
             ".webp" => "image/webp",
-            ".svg" => "image/svg+xml",
-            ".tif" => "image/tiff",
-            ".tiff" => "image/tiff",
-            _ => "application/octet-stream"
+            _ => null
         };
-    }
 }
 
 public record CreateFolderRequest(string? Path, string FolderName, string? Root = null);
@@ -596,12 +558,10 @@ public record UnzipRequest(string? Path, string ZipFileName, string? Root = null
 public record ExportPdfJpgRequest(string? Path, string FileName, string? Root = null);
 public record SaveTextRequest(string? Path, string FileName, string? Content, string? Root = null);
 
-
-
 /// <summary>
 /// The API is authenticated by cookie and has no antiforgery token, so a state-changing request
-/// is accepted only when the browser says it comes from this site (Origin, or Referer as fallback).
-/// SameSite=Lax already blocks most cross-site posts; this also covers sibling subdomains.
+/// is accepted only when the browser says it comes from this site: Sec-Fetch-Site (modern browsers), then Origin,
+/// or Referer as fallback. SameSite=Lax already blocks most cross-site posts; this also covers sibling subdomains.
 /// </summary>
 [AttributeUsage(AttributeTargets.Class | AttributeTargets.Method)]
 public sealed class SameOriginWritesAttribute : ActionFilterAttribute
@@ -614,6 +574,17 @@ public sealed class SameOriginWritesAttribute : ActionFilterAttribute
             return;
         }
 
+        // "same-site" is a sibling subdomain: refused like any other site. "none" is a request the user typed or
+        // bookmarked, which cannot be a POST from a page.
+        var fetchSite = request.Headers["Sec-Fetch-Site"].ToString();
+        if (fetchSite.Equals("cross-site", StringComparison.OrdinalIgnoreCase)
+            || fetchSite.Equals("same-site", StringComparison.OrdinalIgnoreCase))
+        {
+            Refuse(context);
+            return;
+        }
+
+        // Origin "null" (sandboxed frame, data: or file: page) fails Uri parsing below and is refused.
         var source = request.Headers.Origin.ToString();
         if (string.IsNullOrEmpty(source))
         {
@@ -628,7 +599,28 @@ public sealed class SameOriginWritesAttribute : ActionFilterAttribute
         if (!Uri.TryCreate(source, UriKind.Absolute, out var origin)
             || !string.Equals(origin.Host, request.Host.Host, StringComparison.OrdinalIgnoreCase))
         {
-            context.Result = new ObjectResult(new { message = "Požadavek z jiného webu byl odmítnut." }) { StatusCode = StatusCodes.Status403Forbidden };
+            Refuse(context);
+        }
+    }
+
+    private static void Refuse(ActionExecutingContext context)
+        => context.Result = new ObjectResult(new { message = "Požadavek z jiného webu byl odmítnut." }) { StatusCode = StatusCodes.Status403Forbidden };
+}
+
+/// <summary>
+/// Headers on every API response: the browser must not guess content types, and file lists must not be cached
+/// by shared proxies (thumbnails set their own private caching).
+/// </summary>
+[AttributeUsage(AttributeTargets.Class | AttributeTargets.Method)]
+public sealed class ApiResponseHeadersAttribute : ResultFilterAttribute
+{
+    public override void OnResultExecuting(ResultExecutingContext context)
+    {
+        var headers = context.HttpContext.Response.Headers;
+        headers.XContentTypeOptions = "nosniff";
+        if (!headers.ContainsKey(HeaderNames.CacheControl))
+        {
+            headers.CacheControl = "no-store";
         }
     }
 }
