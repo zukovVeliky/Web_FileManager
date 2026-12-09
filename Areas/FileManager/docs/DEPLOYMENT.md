@@ -1,4 +1,4 @@
-﻿# Deployment Checklist (Component-Only), 2.0.0
+# Deployment Checklist (Component-Only), 2.1.0
 
 ## Povinně zkopírovat 1:1
 - `Areas/FileManager`
@@ -46,3 +46,10 @@ appsettings.json: `"UploadLimits": { "MaxRequestBodyBytes": 2147483648 }`. Na II
 - `GET /api/filemanager/list?root=..%2F..` vrátí 403
 - POST s hlavičkou `Origin: https://jiny.example` vrátí 403
 - Obrázek pro web u PNG vytvoří `*-web.jpg`, Exportovat do JPG u PDF vytvoří `*.jpg`
+- `GET /api/filemanager/info` vrátí verzi `2.1.0` a limity
+- odpovědi API mají hlavičku `X-Content-Type-Options: nosniff`
+- na Linuxu se picker (`/FileManager?picker=1`) načte se styly a editor textu zvýrazňuje syntaxi
+
+## Doporučeno
+- `X-Content-Type-Options: nosniff` i pro statické soubory z `media/*`
+- sledovat auditní záznamy `Audit …` v logu kategorie `WebFileManager.Controllers.FileManagerApiController`

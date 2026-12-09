@@ -2,7 +2,7 @@
 
 Souborový správce pro ASP.NET Core (.NET 10, Razor Pages + Web API) jako „copy package“: tři položky se zkopírují do hostitelského projektu a zaregistrují v `Program.cs`.
 
-Verze **2.0.0**. Proti 1.x (commit `09966fa`) přidává ochranu přístupu, pravidla typů souborů, obrázky přes SkiaSharp, náhledy PDF, „Obrázek pro web“, export PDF do JPG, průběh nahrávání a výběr souboru v okně (picker). Úplný seznam je v [docs/CHANGELOG.md](docs/CHANGELOG.md), přechod z 1.x v [docs/MIGRACE-1-NA-2.md](docs/MIGRACE-1-NA-2.md).
+Verze **2.1.0** (bezpečnostní revize, testy a dokumentace, viz [změny](docs/CHANGELOG.md#210-prosinec-2026)). Verze 2.0.0 proti 1.x (commit `09966fa`) přidává ochranu přístupu, pravidla typů souborů, obrázky přes SkiaSharp, náhledy PDF, „Obrázek pro web“, export PDF do JPG, průběh nahrávání a výběr souboru v okně (picker). Úplný seznam je v [docs/CHANGELOG.md](docs/CHANGELOG.md), přechod z 1.x v [docs/MIGRACE-1-NA-2.md](docs/MIGRACE-1-NA-2.md).
 
 ## Co umí
 
@@ -25,13 +25,19 @@ Verze **2.0.0**. Proti 1.x (commit `09966fa`) přidává ochranu přístupu, pra
 │  ├─ Services/FileManagerSetup.cs              AddWebFileManager(), politika přístupu
 │  ├─ Services/FileManagerRoots.cs              povolené kořenové složky
 │  ├─ Services/FileTypePolicy.cs                povolené typy souborů
+│  ├─ Services/FileNameRules.cs                 povolené názvy souborů a složek
 │  ├─ Services/Imaging/ImageTools.cs            obrázky přes SkiaSharp
 │  ├─ Services/ComponentSettings/*              components.settings.json
 │  └─ docs/*                                    nasazení a integrace
 ├─ wwwroot/lib/Filemanager                      js, css, ace, ikony
 ├─ components.settings.json
-└─ docs/                                        changelog, migrace, bezpečnost, API
+├─ docs/                                        kontrakt, API, bezpečnost, vývoj, změny, migrace
+├─ tests/WebFileManager.Tests                   automatické testy (nekopíruje se)
+├─ samples/DemoHost                             ukázkový hostitel pro vývoj (nekopíruje se)
+└─ AGENTS.md, CLAUDE.md                         pokyny pro AI agenty
 ```
+
+Do hostitele se kopírují jen první tři položky. Testy a ukázka slouží k vývoji komponenty, viz [docs/VYVOJ.md](docs/VYVOJ.md).
 
 ## Integrace
 
@@ -112,14 +118,17 @@ window.open('/FileManager?picker=1&onlyImages=1&allowExt=jpg,jpeg,png,webp&callb
 - `components.fileManager.defaults` a `instances[]` (`instanceId`, `pageScope`, `settings.root|onlyImages|allowExt|callback`)
 - souběžně sekce pro další komponenty: `components.avatar.*`, `components.ckEditor.*`
 
-Ve 2.0.0 je výchozí `root` `wwwroot` (= `media/soubory`) a `ckEditor.setPath` `media/soubory`.
+Od 2.0.0 je výchozí `root` `wwwroot` (= `media/soubory`) a `ckEditor.setPath` `media/soubory`.
 
 ## Dokumentace
-- [docs/CHANGELOG.md](docs/CHANGELOG.md): všechny změny proti 1.x
-- [docs/MIGRACE-1-NA-2.md](docs/MIGRACE-1-NA-2.md): přechod z 1.x
+- [docs/KONTRAKT.md](docs/KONTRAKT.md): co se nesmí změnit (adresy, parametry, odpovědi, .NET rozhraní); strojově [docs/api-contract.json](docs/api-contract.json)
+- [docs/CHANGELOG.md](docs/CHANGELOG.md): všechny změny
+- [docs/MIGRACE-1-NA-2.md](docs/MIGRACE-1-NA-2.md): přechod z 1.x a z 2.0.0
 - [docs/API.md](docs/API.md): API a odpovědi
 - [docs/BEZPECNOST.md](docs/BEZPECNOST.md): co komponenta hlídá a co musí zajistit hostitel
 - [docs/ZNAME-PROBLEMY.md](docs/ZNAME-PROBLEMY.md): známá omezení a náměty
+- [docs/VYVOJ.md](docs/VYVOJ.md): vývoj, testy, ukázkový hostitel, vydání
+- [AGENTS.md](AGENTS.md): pravidla a mapa repozitáře pro AI agenty
 - [Areas/FileManager/docs/DEPLOYMENT.md](Areas/FileManager/docs/DEPLOYMENT.md): kontrolní seznam nasazení
 
 ## Související projekty
@@ -134,3 +143,6 @@ Když dostaneš úkol „integruj filemanager“:
 3. V `Program.cs` zavolej `AddWebFileManager(...)` s pravidlem přístupu hostitele a případně `AddFileManagerRoot(...)`.
 4. Ověř: `/FileManager` bez přihlášení přesměruje na přihlášení, po přihlášení se načte; `GET /api/filemanager/list` vrátí JSON.
 5. Neprováděj refaktoring cest ani namespace.
+6. Pravidla a limity zjistíš za běhu z `GET /api/filemanager/info`.
+
+Když máš upravovat samotnou komponentu, řiď se [AGENTS.md](AGENTS.md): zmrazený kontrakt, povinné kontroly cest a `dotnet test tests/WebFileManager.Tests` před každým commitem.
