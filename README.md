@@ -128,6 +128,7 @@ Od 2.0.0 je výchozí `root` `wwwroot` (= `media/soubory`) a `ckEditor.setPath` 
 - [docs/BEZPECNOST.md](docs/BEZPECNOST.md): co komponenta hlídá a co musí zajistit hostitel
 - [docs/ZNAME-PROBLEMY.md](docs/ZNAME-PROBLEMY.md): známá omezení a náměty
 - [docs/VYVOJ.md](docs/VYVOJ.md): vývoj, testy, ukázkový hostitel, vydání
+- [docs/prezentace.html](docs/prezentace.html): přehled verze 2.1.0 jako webová stránka (otevři v prohlížeči)
 - [AGENTS.md](AGENTS.md): pravidla a mapa repozitáře pro AI agenty
 - [Areas/FileManager/docs/DEPLOYMENT.md](Areas/FileManager/docs/DEPLOYMENT.md): kontrolní seznam nasazení
 

@@ -1,0 +1,323 @@
+<!DOCTYPE html>
+<html lang="cs">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Web_FileManager 2.1.0</title>
+<meta name="claude:search" content="Prezentace souborového správce pro ASP.NET Core ve verzi 2.1.0. Ukazuje výsledek bezpečnostní revize, schéma cesty požadavku přes kontroly přístupu, zmrazené rozhraní API, postup integrace a mapu dokumentace. Bílá stránka s tmavým písmem a žlutým zvýrazněním, jako auditní zpráva.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Manrope:wght@400;500;700;800&family=JetBrains+Mono:wght@400&display=swap" rel="stylesheet">
+<style>
+/* VOICE work: a security audit report shown to the team and the owner
+   IDEA an audit report: finding first, the inspected mechanism drawn large, evidence in tables
+   PICTURE the path of a request through the four gates into the allowed folders, refused paths bouncing off
+   COLOUR white ground, ink #101418, one warm yellow slab behind the key figure, slate for structure, red only for refused
+   TYPE Manrope 800 for titles and figures, Manrope for text, JetBrains Mono for code
+   LAYOUT title and verdict across the top, figures row, diagram full width beneath; phone: stack in that order */
+:root{color-scheme:light dark;--bg:light-dark(#ffffff,#101418);--ink:light-dark(#101418,#eef1f4);--soft:light-dark(#4a5563,#a9b3bf);--line:light-dark(#dfe3e8,#2a323c);--panel:light-dark(#f4f6f8,#171d24);--yel:#ffd84a;--yelink:#101418;--ok:light-dark(#1f6f4a,#5fd39a);--no:light-dark(#c2361b,#ff7a5c);--slate:light-dark(#5b6878,#8794a3)}
+:root[data-theme=light]{color-scheme:light}
+:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+html{scroll-padding-top:72px}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.55 Manrope,system-ui,sans-serif;overflow-x:clip}
+a{color:inherit;text-underline-offset:3px}
+.wrap{max-width:1240px;margin:0 auto}
+.band{padding-block:clamp(28px,4vw,64px);padding-left:max(5vw,16px);padding-right:max(5vw,16px)}
+.band+.band{border-top:1px solid var(--line)}
+h1{font-weight:800;font-size:clamp(34px,5vw,52px);line-height:1.05;letter-spacing:-.02em;margin:0 0 14px;text-wrap:balance}
+h2{font-weight:800;font-size:clamp(24px,3vw,32px);line-height:1.1;letter-spacing:-.015em;margin:0 0 10px;text-wrap:balance}
+h3{font-size:17px;margin:0 0 4px}
+p{margin:0 0 12px;max-width:70ch}
+.lead{font-size:19px;max-width:62ch;color:var(--ink)}
+.muted{color:var(--soft)}
+.nav{display:flex;flex-wrap:wrap;gap:6px 18px;padding:12px max(5vw,16px);border-bottom:1px solid var(--line);font-size:15px;position:relative}
+.nav a{text-decoration:none;color:var(--soft)}
+.nav a:hover{color:var(--ink);text-decoration:underline}
+@media(min-width:900px){.nav{position:sticky;top:0;background:var(--bg);z-index:2}}
+.figs{display:grid;grid-template-columns:repeat(auto-fit,minmax(11em,1fr));gap:12px;margin:26px 0 8px}
+.fig-n{padding:16px 18px;border:1px solid var(--line);border-radius:10px}
+.fig-n b{display:block;font-weight:800;font-size:clamp(34px,4vw,46px);line-height:1;letter-spacing:-.02em;white-space:nowrap}
+.fig-n span{display:block;margin-top:6px;color:var(--soft);font-size:14px}
+.fig-n.key{background:var(--yel);border-color:var(--yel);color:var(--yelink)}
+.fig-n.key span{color:#3b3a2c}
+.fig{position:relative;min-height:380px;margin-top:22px;border:1px solid var(--line);border-radius:12px;background:var(--panel)}
+.fig>svg{position:absolute;inset:0;width:100%;height:100%}
+.legend{display:flex;flex-wrap:wrap;gap:8px 22px;margin-top:10px;font-size:14px;color:var(--soft)}
+.legend i{display:inline-block;width:22px;height:3px;vertical-align:middle;margin-right:8px;border-radius:2px}
+.cols{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:28px 44px}
+@media(max-width:760px){.cols{grid-template-columns:minmax(0,1fr)}}
+table{border-collapse:collapse;width:100%;font-size:15px}
+th,td{text-align:left;padding:9px 10px;border-bottom:1px solid var(--line);vertical-align:top}
+th{font-weight:700;color:var(--soft);font-size:14px}
+td code,p code,li code{font:14px/1.4 "JetBrains Mono",ui-monospace,monospace;background:var(--panel);padding:1px 5px;border-radius:4px;overflow-wrap:anywhere}
+.sev{display:inline-block;padding:2px 9px;border-radius:999px;font-size:13px;font-weight:700;white-space:nowrap}
+.sev.v{background:var(--no);color:#fff}
+.sev.s{background:var(--yel);color:#101418}
+.sev.n{border:1px solid var(--line);color:var(--soft)}
+.tally{display:grid;gap:8px;margin:14px 0 22px;max-width:560px}
+.tally div{display:grid;grid-template-columns:6.5em minmax(0,1fr) 2em;gap:10px;align-items:center;font-size:14px}
+.tally .bar{height:14px;border-radius:3px}
+.tally b{text-align:right}
+.scroll{overflow-x:auto}
+pre{overflow-x:auto;margin:0;padding:14px 16px;background:var(--panel);border:1px solid var(--line);border-radius:10px;font:14px/1.5 "JetBrains Mono",ui-monospace,monospace}
+.code{position:relative}
+.copy{position:absolute;top:8px;right:8px;min-height:36px;padding:6px 12px;border-radius:8px;border:1px solid var(--line);background:var(--bg);color:var(--ink);font:600 14px Manrope,sans-serif;cursor:pointer}
+.copy:focus-visible,a:focus-visible{outline:3px solid var(--yel);outline-offset:2px}
+ol.steps{padding-left:1.3em;margin:0 0 16px}
+ol.steps li{margin-bottom:8px}
+.docs{display:grid;grid-template-columns:repeat(auto-fit,minmax(15em,1fr));gap:12px}
+.doc{border:1px solid var(--line);border-radius:10px;padding:14px 16px}
+.doc p{font-size:15px;margin:4px 0 0;color:var(--soft)}
+.doc .who{font-size:13px;font-weight:700;color:var(--slate)}
+ul.plain{padding-left:1.1em;margin:0}
+ul.plain li{margin-bottom:6px}
+footer{font-size:14px;color:var(--soft)}
+@media(max-width:600px){table{font-size:13px}th,td{padding:6px 4px}.stack thead{display:none}.stack tr{display:grid;padding-block:10px;border-bottom:1px solid var(--line)}.stack td{display:flow-root;border:0;padding:3px 0;padding-inline-start:6.5em}.stack td::before{content:attr(data-l);float:inline-start;width:6em;margin-inline-start:-6.5em;color:var(--soft);font-size:12px}.fig{min-height:560px}}
+</style>
+<script>new MutationObserver(()=>{for(const c of document.querySelectorAll('.stack td:not([data-l])')){let i=0,p=c;while(p=p.previousElementSibling)i+=p.colSpan;c.dataset.l=c.closest('table').rows[0].cells[i]?.textContent||''}}).observe(document,{childList:true,subtree:true})</script>
+</head>
+<body>
+<nav class="nav" aria-label="Oddíly">
+  <a href="#revize">Revize</a><a href="#kontrakt">Zmrazený kontrakt</a><a href="#funkce">Co umí</a><a href="#integrace">Integrace</a><a href="#dokumentace">Dokumentace</a><a href="#dal">Co dál</a>
+</nav>
+
+<header class="band">
+  <div class="wrap">
+    <h1>Web_FileManager 2.1.0: dvě vážné díry zavřené, rozhraní beze změny</h1>
+    <p class="lead">Souborový správce pro ASP.NET Core prošel bezpečnostní revizí. Opravených nálezů je dvanáct. Nejhorší dva dovolovaly přihlášenému editorovi smazat data mimo svou složku nebo jedním kliknutím shodit celý web. Adresy, parametry a odpovědi API zůstaly stejné, takže stávající integrace fungují dál.</p>
+    <div class="figs">
+      <div class="fig-n key"><b>12</b><span>opravených nálezů, z toho 2 vážné</span></div>
+      <div class="fig-n"><b>103</b><span>automatických testů (dřív 0)</span></div>
+      <div class="fig-n"><b>14</b><span>endpointů pod zmrazeným kontraktem</span></div>
+      <div class="fig-n"><b>0</b><span>změn, které by rozbily integraci</span></div>
+    </div>
+    <div class="fig" id="fig" role="img" aria-label="Schéma: požadavek prochází čtyřmi kontrolami (přihlášení a politika, stejný web, kořenová složka a cesta, název a typ souboru) a teprve potom se zapíše do povolené složky. Požadavky z jiného webu, cesty s .. a nepovolené typy jsou odmítnuty."><svg id="sv"></svg></div>
+    <div class="legend"><span><i style="background:var(--ok)"></i>projde do povolené složky</span><span><i style="background:var(--no)"></i>odmítnuto (401, 403)</span><span><i style="background:var(--yel)"></i>nové ve 2.1.0</span></div>
+  </div>
+</header>
+
+<section class="band" id="revize">
+  <div class="wrap">
+    <h2>Revize našla chyby hlavně v práci s názvy položek</h2>
+    <p>Hranice „jen uvnitř kořenové složky“ se kontrolovala u cest ke složkám, ale ne u názvů položek, které klient posílá v seznamech. Teď každý název projde jedním společným resolverem a každá oprava má test.</p>
+    <div class="tally" id="tally"></div>
+    <div class="scroll">
+      <table class="stack">
+        <thead><tr><th>Závažnost</th><th>Problém</th><th>Oprava</th></tr></thead>
+        <tbody id="findings"></tbody>
+      </table>
+    </div>
+  </div>
+</section>
+
+<section class="band" id="kontrakt">
+  <div class="wrap cols">
+    <div>
+      <h2>Co se nesmí změnit</h2>
+      <p>Na tyto adresy a názvy spoléhají hostitelské aplikace, CKEditor, avatary a formuláře. Ve verzi 2 je jde jen rozšiřovat.</p>
+      <ul class="plain">
+        <li>stránka <code>/FileManager</code>, parametry <code>picker</code>, <code>root</code>, <code>onlyImages</code>, <code>allowExt</code>, <code>callback</code> a jejich aliasy</li>
+        <li>volání <code>window.opener[callback](url, nazev)</code>, výchozí <code>ZachyceniURLCKeditor</code></li>
+        <li>API <code>/api/filemanager/*</code>, politika <code>WebFileManager</code>, tělo chyby <code>{ message }</code></li>
+        <li>namespace <code>WebFileManager.*</code>, <code>AddWebFileManager</code>, <code>AddFileManagerRoot</code></li>
+        <li>cesta <code>/lib/Filemanager</code>, výchozí složka <code>media/soubory</code></li>
+      </ul>
+      <p class="muted" style="margin-top:14px">Strojově je kontrakt zapsaný v <code>docs/api-contract.json</code>. Test <code>ContractTests</code> spadne při každé změně, která by ho porušila.</p>
+    </div>
+    <div class="scroll">
+      <table class="stack">
+        <thead><tr><th>Metoda</th><th>Cesta</th><th>Vrací</th></tr></thead>
+        <tbody id="endpoints"></tbody>
+      </table>
+    </div>
+  </div>
+</section>
+
+<section class="band" id="funkce">
+  <div class="wrap cols">
+    <div>
+      <h2>Co komponenta umí</h2>
+      <ul class="plain">
+        <li>procházení, nahrávání s průběhem a opakováním, složky, přejmenování, mazání, kopírování a přesun tažením</li>
+        <li>ZIP a rozbalení ZIP s ochranou proti zip slip a ZIP bombám</li>
+        <li>náhledy obrázků a první strany PDF, detail obrázku s metadaty, editor textu (Ace)</li>
+        <li><b>Obrázek pro web</b>: kopie <code>nazev-web.jpg</code>, nejvýš 1600 px, bez metadat</li>
+        <li><b>Exportovat do JPG</b>: první strana PDF, 2000 px</li>
+        <li><b>picker</b>: okno pro výběr souboru do editoru nebo formuláře</li>
+        <li>zmenšení a očištění fotek od EXIF a GPS ve vybraných složkách</li>
+      </ul>
+    </div>
+    <div>
+      <h2>Nové ve 2.1.0</h2>
+      <ul class="plain">
+        <li><code>GET /api/filemanager/info</code> vrací verzi, limity a povolené přípony, pro klienty i AI agenty</li>
+        <li>auditní log každé změny: kdo, co, kde</li>
+        <li>náhledy s <code>ETag</code>, opakované zobrazení složky vrací 304</li>
+        <li>picker a editor fungují i na Linuxu (dřív <code>~/Lib</code>)</li>
+        <li>chyby ze serveru se v UI zobrazí, dřív se ztrácely</li>
+        <li>ukázkový hostitel <code>samples/DemoHost</code> spustitelný jedním příkazem</li>
+      </ul>
+    </div>
+  </div>
+</section>
+
+<section class="band" id="integrace">
+  <div class="wrap cols">
+    <div>
+      <h2>Integrace ve třech krocích</h2>
+      <ol class="steps">
+        <li>Zkopírovat <code>Areas/FileManager</code>, <code>wwwroot/lib/Filemanager</code> a <code>components.settings.json</code>.</li>
+        <li>Přidat balíčky <code>SkiaSharp</code> 3.119.2 a <code>PDFtoImage</code> 5.2.1 (na Linuxu i nativní SkiaSharp).</li>
+        <li>Zaregistrovat v <code>Program.cs</code> s vlastním pravidlem přístupu.</li>
+      </ol>
+      <p>Z 2.0.0 stačí znovu zkopírovat první dvě složky, kód hostitele se nemění.</p>
+    </div>
+    <div class="code">
+      <button class="copy" type="button" id="copy">Kopírovat</button>
+<pre id="snippet">using WebFileManager.Services;
+
+builder.Services.AddRazorPages();
+builder.Services.AddControllers();
+builder.Services.AddWebFileManager(
+    policy => policy.RequireRole("Administrator", "Editor"));
+builder.Services.AddFileManagerRoot(
+    new FileManagerRoot("media/events"));
+
+app.UseStaticFiles();
+app.UseAuthentication();
+app.UseAuthorization();
+app.MapControllers();
+app.MapRazorPages();</pre>
+    </div>
+  </div>
+</section>
+
+<section class="band" id="dokumentace">
+  <div class="wrap">
+    <h2>Dokumentace podle toho, kdo ji čte</h2>
+    <div class="docs" id="docs"></div>
+  </div>
+</section>
+
+<section class="band" id="dal">
+  <div class="wrap cols">
+    <div>
+      <h2>Co zůstává otevřené</h2>
+      <ul class="plain">
+        <li>picker potřebuje jQuery a Bootstrap z hostitele</li>
+        <li>URL souborů nejsou kódované; znak <code>#</code> v názvu adresu rozbije, oprava změní kontrakt, proto až ve 3.0</li>
+        <li>symbolický odkaz uvnitř kořene vedoucí ven by komponenta následovala</li>
+        <li>upload jde po jednom souboru</li>
+      </ul>
+    </div>
+    <div>
+      <h2>Doporučení</h2>
+      <ul class="plain">
+        <li>přenést opravy 2.1.0 i do interní verze, ze které komponenta vznikla, protože má stejný kód</li>
+        <li>nastavit <code>X-Content-Type-Options: nosniff</code> i pro statické soubory v <code>media/*</code></li>
+        <li>sledovat záznamy <code>Audit …</code> v logu</li>
+      </ul>
+    </div>
+  </div>
+</section>
+
+<footer class="band">
+  <div class="wrap">Zdroj: <a href="https://github.com/zukovVeliky/Web_FileManager">github.com/zukovVeliky/Web_FileManager</a>, větev s verzí 2.1.0. Údaje na stránce vycházejí z revize kódu a z běhu testů.</div>
+</footer>
+
+<script>
+{
+const esc=s=>String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const code=s=>esc(s).replace(/`([^`]+)`/g,'<code>$1</code>');
+
+const findings=[
+ ['v','`delete-multiple`, `copy` a `zip` s názvem `..` pracovaly s rodičem kořene: šlo smazat celé `wwwroot/media`','každý název přes `ResolveChild`; `.` a `..` dají 403 dřív, než se cokoli změní'],
+ ['v','kopírování složky do vlastní podsložky: nekonečná rekurze a pád celého procesu webu','kontrola cíle, procházení stromu bez rekurze'],
+ ['s','náhled vracel SVG jako `image/svg+xml` a libovolné soubory','vrací jen rastrové obrázky, jinak 404'],
+ ['s','hlášky operačního systému s absolutními cestami serveru v odpovědi','klient dostane jen hlášky komponenty'],
+ ['s','ZIP bomba bez limitu, duplicitní položka končila chybou 500','10 000 položek, 2 GiB, počítání skutečných bajtů'],
+ ['s','JSON požadavky s limitem uploadu (až 2 GiB do paměti)','1 MB, editor textu 10 MB'],
+ ['n','názvy s `:` (NTFS stream), koncovou tečkou, `CON`, `NUL`','pravidla názvů `FileNameRules`'],
+ ['n','HTML přejmenované na `.jpg` šlo nahrát','kontrola obsahu obrázků'],
+ ['n','obyčejný GET `list` zakládal složky, i v `lib`','čtení nic nevytváří'],
+ ['n','dva souběžné uploady stejného jména: druhý přepsal první','`FileMode.CreateNew`'],
+ ['n','`callback` pickeru mohl být `eval` nebo jiná globální funkce','jen prostý název, bez vestavěných funkcí'],
+ ['n','pomocné metody mazaly cokoli a předávaly neošetřené argumenty procesu','resolvery a `ArgumentList`']
+];
+const sevName={v:'vysoká',s:'střední',n:'nízká'};
+document.getElementById('findings').innerHTML=findings.map(([s,p,f])=>`<tr><td><span class="sev ${s}">${sevName[s]}</span></td><td>${code(p)}</td><td>${code(f)}</td></tr>`).join('');
+const counts=['v','s','n'].map(k=>[k,findings.filter(f=>f[0]===k).length]);
+const max=Math.max(...counts.map(c=>c[1]));
+const barCol={v:'var(--no)',s:'var(--yel)',n:'var(--slate)'};
+document.getElementById('tally').innerHTML=counts.map(([k,n])=>`<div><span>${sevName[k]}</span><span class="bar" style="width:${n/max*100}%;background:${barCol[k]}"></span><b>${n}</b></div>`).join('');
+
+const endpoints=[
+ ['GET','list','seznam položek'],['POST','create-folder','200'],['POST','rename','200 / 400 / 409'],['POST','delete','200 / 400'],
+ ['POST','delete-multiple','200'],['POST','copy','200'],['POST','zip','{ zipName }'],['POST','unzip','200 / 400'],
+ ['POST','upload','{ uploaded[] }'],['GET','thumbnail','image/jpeg'],['POST','save-text','{ success }'],
+ ['POST','web-image','soubor a rozměry'],['POST','export-pdf-jpg','{ fileName, url }'],['GET','info','pravidla a limity (nové)']
+];
+document.getElementById('endpoints').innerHTML=endpoints.map(([m,p,r])=>`<tr><td>${m}</td><td><code>${esc(p)}</code></td><td>${esc(r)}</td></tr>`).join('');
+
+const docs=[
+ ['Integrátor','README.md','co zkopírovat, Program.cs, parametry stránky, kořenové složky'],
+ ['Integrátor','docs/KONTRAKT.md','co se nesmí změnit; strojově docs/api-contract.json'],
+ ['Integrátor','docs/API.md','všechny endpointy, chyby a limity'],
+ ['Provoz','Areas/FileManager/docs/DEPLOYMENT.md','kontrolní seznam nasazení a ověření'],
+ ['Provoz','docs/BEZPECNOST.md','co hlídá komponenta, co hostitel, výsledky revize'],
+ ['Vývojář','docs/VYVOJ.md','architektura, testy, ukázkový hostitel, vydání'],
+ ['AI agent','AGENTS.md','mapa repozitáře, příkazy, pevná pravidla, postup přidání funkce'],
+ ['Všichni','docs/CHANGELOG.md','změny po verzích; přechod v MIGRACE-1-NA-2.md']
+];
+document.getElementById('docs').innerHTML=docs.map(([w,f,d])=>`<div class="doc"><div class="who">${esc(w)}</div><h3><a href="https://github.com/zukovVeliky/Web_FileManager/blob/main/${esc(f)}">${esc(f)}</a></h3><p>${esc(d)}</p></div>`).join('');
+
+const btn=document.getElementById('copy');
+btn.addEventListener('click',async()=>{
+  try{await navigator.clipboard.writeText(document.getElementById('snippet').textContent);btn.textContent='Zkopírováno';}
+  catch{btn.textContent='Kopírování nejde, označte text';}
+  setTimeout(()=>{btn.textContent='Kopírovat'},2200);
+});
+
+const gates=[
+ ['Přihlášení','politika WebFileManager',false,'bez přihlášení 401'],
+ ['Stejný web','Origin, Sec-Fetch-Site',true,'cizí web 403'],
+ ['Kořen a cesta','ResolveRootContext, GetAbsolutePath',false,'mimo kořen 403'],
+ ['Název a typ','ResolveChild, FileNameRules, FileTypePolicy',true,'.. .html .svg 403']
+];
+const sv=document.getElementById('sv');
+const draw=()=>{
+  const W=sv.clientWidth,H=sv.clientHeight;if(!W||!H)return;
+  const narrow=W<1060;const pad=narrow?16:28;
+  let out='<defs><marker id="ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="var(--ok)"/></marker><marker id="ar" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="var(--no)"/></marker></defs>';
+  const box=(x,y,w,h,fill,stroke)=>`<rect x="${x}" y="${y}" width="${w}" height="${h}" rx="10" fill="${fill}" stroke="${stroke}" stroke-width="1.5"/>`;
+  const txt=(x,y,s,size,weight,fill,anchor='start')=>`<text x="${x}" y="${y}" font-size="${size}" font-weight="${weight}" fill="${fill}" text-anchor="${anchor}" font-family="Manrope,sans-serif">${esc(s)}</text>`;
+  if(!narrow){
+    const n=gates.length+2,gap=14,bw=(W-pad*2-gap*(n-1))/n,by=H*0.22,bh=Math.min(132,H*0.38);
+    const cx=i=>pad+i*(bw+gap);
+    out+=box(cx(0),by,bw,bh,'var(--bg)','var(--line)')+txt(cx(0)+14,by+30,'Prohlížeč',16,800,'var(--ink)')+txt(cx(0)+14,by+52,'filemanager.js',13,400,'var(--soft)')+txt(cx(0)+14,by+72,'fetch /api/filemanager',13,400,'var(--soft)');
+    gates.forEach((g,i)=>{const x=cx(i+1);out+=box(x,by,bw,bh,g[2]?'color-mix(in srgb,var(--yel) 26%,var(--bg))':'var(--bg)',g[2]?'var(--yel)':'var(--line)');
+      out+=txt(x+14,by+28,(i+1)+'. '+g[0],15,800,'var(--ink)');
+      g[1].split(', ').forEach((t,j)=>{out+=txt(x+14,by+50+j*18,t.length>22&&bw<170?t.slice(0,20)+'…':t,12.5,400,'var(--soft)')});
+      out+=`<line x1="${x+bw/2}" y1="${by+bh}" x2="${x+bw/2}" y2="${H-64}" stroke="var(--no)" stroke-width="2" stroke-dasharray="4 4" marker-end="url(#ar)"/>`;
+      out+=txt(x+bw/2,H-36,g[3],13,700,'var(--no)','middle');});
+    const lx=cx(n-1);
+    out+=box(lx,by,bw,bh,'color-mix(in srgb,var(--ok) 14%,var(--bg))','var(--ok)')+txt(lx+14,by+30,'wwwroot',16,800,'var(--ink)')+txt(lx+14,by+52,'media/soubory',13,400,'var(--soft)')+txt(lx+14,by+72,'+ registrované složky',13,400,'var(--soft)')+txt(lx+14,by+92,'lib jen ke čtení',13,400,'var(--soft)');
+    for(let i=0;i<n-1;i++){out+=`<line x1="${cx(i)+bw}" y1="${by+bh/2}" x2="${cx(i+1)-2}" y2="${by+bh/2}" stroke="var(--ok)" stroke-width="2.5" marker-end="url(#ah)"/>`}
+    out+=txt(pad,by-26,'Každý požadavek projde čtyřmi kontrolami, než se dotkne disku',15,700,'var(--ink)');
+  }else{
+    const rows=gates.length+2,gap=10,top=20,bh=(H-top-16-gap*(rows-1))/rows,bw=W-pad*2-112;
+    const ry=i=>top+i*(bh+gap);
+    out+=box(pad,ry(0),bw,bh,'var(--bg)','var(--line)')+txt(pad+12,ry(0)+bh/2+5,'Prohlížeč',15,800,'var(--ink)');
+    gates.forEach((g,i)=>{const y=ry(i+1);out+=box(pad,y,bw,bh,g[2]?'color-mix(in srgb,var(--yel) 26%,var(--bg))':'var(--bg)',g[2]?'var(--yel)':'var(--line)')+txt(pad+12,y+bh/2+5,(i+1)+'. '+g[0],14,800,'var(--ink)');
+      out+=`<line x1="${pad+bw}" y1="${y+bh/2}" x2="${pad+bw+26}" y2="${y+bh/2}" stroke="var(--no)" stroke-width="2" stroke-dasharray="4 4" marker-end="url(#ar)"/>`+txt(pad+bw+32,y+bh/2+5,g[3].split(' ').pop(),13,700,'var(--no)');});
+    const y=ry(rows-1);out+=box(pad,y,bw,bh,'color-mix(in srgb,var(--ok) 14%,var(--bg))','var(--ok)')+txt(pad+12,y+bh/2+5,'wwwroot, povolené složky',14,800,'var(--ink)');
+    for(let i=0;i<rows-1;i++){out+=`<line x1="${pad+28}" y1="${ry(i)+bh}" x2="${pad+28}" y2="${ry(i+1)-2}" stroke="var(--ok)" stroke-width="2.5" marker-end="url(#ah)"/>`}
+  }
+  sv.innerHTML=out;
+};
+const ro=new ResizeObserver(draw);ro.observe(sv);
+}
+</script>
+</body>
+</html>
